@@ -2741,3 +2741,46 @@ height (one pixel on 10-schubert careless p07, where three tilted staffs overlap
 "inv_scale_x > 0"); homr-rs then panicked on a NaN unit size. The fallback now covers exactly
 homr's failing case (canvas_size with a zero side). check_pages unchanged: bench 227
 identical, 6 both fail, the same 7 read where homr fails; Of a Rose 11/11; testdata 41 + 8.
+
+## Native speed: threads and SME (native-speed)
+
+homr-rs natively was slower than homr (Of a Rose, 11 photos, M5 Max, CPU only): 23.7 s a
+page against 17.2 s on one thread, 14.0 s against 9.1 s on four. homr's split by model
+(onnxruntime 1.32.0, its own timers): segnet 10.8 s, encoder 3.1 s, decoder 1.6 s, the rest
+(Python, OpenCV, numpy) 3.1 s; homr-rs: segnet 14.2 s, encoder 7.6 s, decoder 1.5 s, the
+rest 0.4 s. Two thirds of the encoder's time was fc1/fc2 (45 GFLOP a staff), already at
+about 26 FLOP a cycle, 80% of one core's NEON peak: packing B into panels and blocking K
+changed nothing (bits or speed) and was dropped. onnxruntime's Gemm runs at 1,349 GFLOPS
+on one thread (1280x384x1536), far past NEON: it uses SME (FEAT_SME, FEAT_SME2 on M4/M5).
+
+- `encoder::set_threads(n)` (default 1): the NEON matrix product shares whole 4-row tiles
+  among threads natively. 111 staffs, 4 threads: 87 s -> 46 s.
+- `src/sme.rs`: where the processor has SME (sysctl hw.optional.arm.FEAT_SME on macOS,
+  HWCAP2_SME on Linux, a 512-bit streaming vector; HOMR_NO_SME=1 turns it off), the
+  encoder's matrix products and segnet's convolutions run on ZA: a 32x32 output block is
+  four 16x16 tiles, FMOPA adding one outer product per K. Stable Rust, inline assembly; the
+  asm declares every vector and predicate register clobbered (smstart/smstop zero them).
+  FMOPA (fp32, non-widening) rounds each product-sum once, as FMLA does: a probe of 64,000
+  values over wide exponents matched ascending fused chains bit for bit. Each kernel keeps
+  its NEON order (encoder: ascending K from the bias or zero; segnet: input channel, ky, kx
+  from zero, then the bias and ReLU), so results are unchanged. Segnet's block is 32
+  output channels by any two 16-column stretches of output, so 10- and 20-wide layers
+  waste little.
+
+Checked: the encoder's contexts on Of a Rose's 111 staffs bit-identical (one fingerprint
+over all bits, 0507973ad10f70f7) on NEON 1 and 4 threads and SME 1 and 4 threads; segnet's
+logits on 108 tiles (p01, p05) bit-identical SME against NEON; whole pages: the MusicXML of
+all 11 pages identical before and after. Unit tests compare SME with fused chains (edges,
+bias, threads) and SME with NEON convolutions (odd shapes, strides, 1x1 to 7x7).
+
+Speed after (per page, wall; G cycles from proc_pid_rusage, all threads; machine shared
+with other work, so cycles are the steadier figure):
+
+| | homr 1.0.0 | homr-rs |
+|---|---|---|
+| 1 thread | 15.9 s, 63.0 G cycles | 7.7 s, 29.5 G cycles (segnet 2.6 s, encoder + decoder 4.7 s) |
+| 4 threads (homr-rs: segnet tiles, staffs in parallel) | 8.0 s, 86.7 G cycles | 3.2 s, 37.2 G cycles |
+
+segnet alone: 257 -> 46 ms a tile (0.97 -> 0.17 G cycles); encoder: 2.59 -> 1.22 G cycles a
+staff, level with onnxruntime's. Not on SME yet: the decoder (1.5 s a page), the
+encoder's depthwise 7x7, GELU and LayerNorm (now most of its 0.3 s a staff).
