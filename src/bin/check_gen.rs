@@ -3,7 +3,7 @@
 //! wrote. The Rust generator gets the same voices (and the time signatures a page
 //! inherits from the previous one, if any); the output must be identical.
 //!   check_gen <cases dir> [OUT_DIR]   (OUT_DIR: where to save the Rust output of differing cases)
-use homr_rs::musicxml::{generate_xml_inherited, TimeSignature, XmlOptions};
+use homr_rs::musicxml::{generate_xml_inherited, last_time_signatures, TimeSignature, XmlOptions};
 use homr_rs::tokens::{remove_duplicated_symbols, Symbol};
 use homr_rs::triplets::restore_unmarked_triplets;
 use serde_json::Value;
@@ -112,6 +112,14 @@ fn main() {
             calls[k].1 += b;
         }
         let want = fs::read_to_string(d.join(format!("{name}.musicxml")));
+        if let Some(from) = case["inherited_from"].as_str() {
+            // the inherited times are homr's last_time_signatures of that file
+            let previous = fs::read_to_string(d.join(from)).unwrap();
+            if last_time_signatures(&previous) != inherited {
+                diff += 1;
+                println!("DIFF {name}: last_time_signatures of {from}");
+            }
+        }
         let got = std::panic::catch_unwind(|| {
             generate_xml_inherited(&voices, title, &inherited, XmlOptions::default())
         });

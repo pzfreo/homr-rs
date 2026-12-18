@@ -50,7 +50,8 @@ if os.environ.get("CHAIN"):
                 continue
             case = json.load(open(os.path.join(out, page, "voices.json")))
             d = os.path.join(out, page + "+chained"); os.makedirs(d, exist_ok=True)
-            chained = {"voices": case["voices"], "title": case["title"], "inherited_times": times}
+            chained = {"voices": case["voices"], "title": case["title"], "inherited_times": times,
+                       "inherited_from": os.path.join("..", before, before + ".musicxml")}
             json.dump(chained, open(os.path.join(d, "voices.json"), "w"))
             try:
                 root = generate_xml(XmlGeneratorArguments(False, None, None), [de(v) for v in case["voices"]], case["title"], times)

@@ -2627,7 +2627,8 @@ homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder by
   restore_unmarked_triplets 797/797 the same symbols. Beams on 205 pages, octave clefs on
   73, octave shifts on 7, tuplets on 101, ties on 148. `CHAIN=1` makes the pages of each
   score continue the previous page's time signatures (last_time_signatures, as run_homr
-  does): **191/191 byte-identical** (32 of them changed by the inheritance).
+  does): **191/191 byte-identical** (32 of them changed by the inheritance), and the Rust
+  `last_time_signatures` of each previous page's file equals homr's, 191/191.
 - **The 12 recorded pages** (tools/record_decoder.py's recordings in h617/rec were made with
   OpenCV 5.1.0, Pillow 13.0.0, onnxruntime 1.32.0): captured again in that environment, the
   file homr writes equals the recording's native.musicxml on all 12, and the Rust generator
