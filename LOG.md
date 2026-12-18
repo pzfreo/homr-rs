@@ -2599,3 +2599,74 @@ homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder by
   Elgar photo: every value bit-identical (before the GELU change: max 5.7e-6 off). Adding
   the bias first (as for the convolutions) made it worse; it is added last.
 - 509 no longer loads (vocabulary sizes are checked against tokens.rs).
+
+### Page analysis (homr 1.0.0's staff_relations.py, staff detection, regions, hidden staffs), checked
+- **Staffs into systems by two CNNs** (`relations.rs`, a port of staff_relations.py, and
+  main.group_staffs): brace_dot_detection.py is gone upstream. staff_pieces_h1 joins staffs
+  which are pieces of one staff (crop 5x40x192 of the page and the masks, plus 5 features),
+  staff_relations_pdmx2 says whether two staffs above each other are separate, in one system
+  or a grand staff (crop 5x96x96). Systems are what the pairs which aren't separate join
+  (union-find), grand staffs the most likely pairs; a system is `certain` when no pair in it
+  has more than 10% for separate. `braces::MultiStaff` has `certain` now, and system_repair
+  follows it (no splitting of a sure system, no regrouping by pattern if any is sure). The old
+  brace rule (`braces::multi_staffs`) stays, unused here, as Partsong's own grouping calls it.
+- **relnet.rs** runs the two models (3x3 convolutions with ReLU, max pooling, a 1x1
+  convolution, Gemm), with segnet's convolution, from the ONNX files. Against onnxruntime on
+  homr's own crops (check_relations, every pair of every page below): 3,327 relation pairs and
+  14 piece pairs, the largest probability difference 6.6e-7, 5,137 of 10,009 probabilities
+  bit-identical, no decision differs.
+- Native arithmetic the crops need (each checked against cv2/numpy): np.interp is
+  fma(slope, x - xp[j], fp[j]), and numpy's search keeps its guess from one x to the next,
+  which decides where a joined staff's points are out of order in x (one Apple Tree crop);
+  cv2.remap of float32 rounds coordinates to 1/32 and sums the four neighbours as
+  fma(v3,w3, fma(v2,w2, fma(v0,w0, v1*w1))); cv2.resize INTER_AREA of uint8 is in
+  carotene (an exact 2x rounds half up) or OpenCV's generic code, whose row sum is fused and
+  whose sum of rows is not (vector multiply, then add).
+- **Staff detection**: filter_neighbor_page first keeps the left page of two side by side
+  (`_left_page`); staffs without a clef are only looked for where no staff is yet. **Staff
+  regions**: only staffs which overlap a staff horizontally limit its region. homr-rs's own
+  guard (a neighbour's limit never cut into the staff itself) is gone: homr cuts a tilted
+  staff where the next one reaches into it, so the region is homr's again, and a region with
+  no height fails the page, as homr's resize does. **Hidden staffs**: their measure rests
+  start with the clefs the part has where it shows and the shown staff's key and time
+  signature (`_leading_signs`). homr's new bar line symbols on staffs only feed number
+  recognition (not ported; homr skips it without numbers_v1).
+- **Native OpenCV fuses multiply-adds in minAreaRect** (rotatingCalipers) and boxPoints
+  (clang contracts `a*b + c` on arm64). Staff-line fragments were one float32 step off on
+  most photos, which moved staffs by up to 5e-4 px and, on a few bench pages, changed a
+  staff's number of grid points or the bar lines found. geom.rs now fuses where clang does; check_symbols then agrees.
+  Every platform gives the same (WebAssembly calls a software fma there).
+- **np.tan** is the system's; the libm crate's differs in the last bit for about a quarter
+  of the angles, which moves staffs by up to 9e-13 px. Kept (the same on every platform);
+  the `system-tan` feature uses the system's to check exactly.
+- **check_pages, PAGES_ONLY=1** (tools/dump_canvases.py with CROPS=1 records every step of
+  homr: single staffs, piece pairs with features, probabilities and the joined staffs,
+  vertical pairs and probabilities, the models' inputs, systems with grand staffs and
+  certain, after repair_systems, and each staff image's region), against native homr 1.0.0,
+  with `--features system-tan`:
+
+  | pages | identical | both fail | different | staffs read |
+  |---|---|---|---|---|
+  | bench (240; a teaser image went missing) | 227 | 13 | 0 | 2,429 |
+  | Of a Rose photos p01-p11 | 11 | 0 | 0 | 111 |
+  | Partsong testdata (49) | 41 | 8 | 0 | 364 |
+
+  Identical: the same staffs (every grid point), the same model inputs (0 of 154 million
+  values differ), the same decisions, the same systems, repaired systems and regions. Both
+  fail: "No staffs found", "No noteheads or clefs found", or (7 careless photos) a staff
+  region of no height, which homr's resize rejects. These pages have 3,627 single staffs,
+  14 piece pairs (5 pages join pieces), 3,327 vertical pairs, 738 systems (674 certain),
+  655 grand staffs. Without the feature the same pages pass with staffs up to 9e-13 px
+  apart (counted as close).
+- Synthetic checks against homr 1.0.0: repair_systems with random `certain` flags
+  (synth_systems.py, 3,000 cases, 891 with a certain system): 3,000 the same;
+  parse_staffs (PARSE=1, 5,982 readings, 504 with measure rests for hidden staffs): the same;
+  staff detection on drawn masks (synth_staff_cases.py, 399 pages): the same, and breaking
+  the left-page rule or the no-staff-yet filter makes 2 and 4 pages differ.
+- **Staff images still differ** from native homr's in 1.8% of pixels, almost all by 1-2
+  grey levels (up to 3; one image of a careless Holst photo by 220 where a black contour at
+  the edge is removed in one and not the other). Cause: native arm64 OpenCV resizes uint8
+  with INTER_LINEAR through its carotene HAL (`Custom HAL: YES (carotene)` in
+  cv2.getBuildInformation()); homr-rs follows OpenCV's own code. On random images our
+  resize differs from native cv2.resize in 21% of pixels. Not ported: carotene's source isn't
+  here. check_pages feeds homr's staff images to the transformer as before.
