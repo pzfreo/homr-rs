@@ -338,8 +338,39 @@ pub(super) unsafe fn product(
             product_strict(a, b, out, m, k, n, bias);
         }
     }
-    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "relaxed-simd"))))]
+    #[cfg(target_arch = "aarch64")]
+    product_threads(a, b, out, m, k, n, bias);
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
     product_tiles(a, b, out, m, k, n, bias, |a, b, c| madd(a, b, c));
+}
+
+/// `product_tiles` with its 4-row tiles shared among `super::threads()` threads, in
+/// whole tiles: each value is the same chain whatever the number of threads.
+#[cfg(target_arch = "aarch64")]
+unsafe fn product_threads(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    bias: Option<&[f32]>,
+) {
+    let tiles = m / 4;
+    let threads = super::threads().clamp(1, tiles.max(1));
+    if threads == 1 {
+        return product_tiles(a, b, out, m, k, n, bias, |a, b, c| madd(a, b, c));
+    }
+    let rows = tiles.div_ceil(threads) * 4;
+    std::thread::scope(|s| {
+        for (a, out) in a.chunks(rows * k).zip(out.chunks_mut(rows * n)) {
+            s.spawn(move || {
+                let m = out.len() / n;
+                // SAFETY: each chunk is whole 4-row tiles of A and out (m is a multiple of 4).
+                unsafe { product_tiles(a, b, out, m, k, n, bias, |a, b, c| madd(a, b, c)) }
+            });
+        }
+    });
 }
 
 /// Four rows by sixteen columns, ascending K, with the given multiply-add.

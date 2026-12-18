@@ -441,4 +441,25 @@ mod tests {
     fn rejects_wrapped_matrix_dimensions_before_simd() {
         matmul(&[], &[0.0; 32], usize::MAX / 2 + 1, 2, 16, None);
     }
+    #[test]
+    fn threads_share_rows_without_changing_a_value() {
+        let (m, k, n) = (40, 37, 48); // 10 tiles: uneven shares for 3 threads
+        let mut x = 0x9e37_79b9u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 2f32.powi((x % 24) as i32 - 12)
+        };
+        let a: Vec<f32> = (0..m * k).map(|_| next()).collect();
+        let b: Vec<f32> = (0..k * n).map(|_| next()).collect();
+        let bias: Vec<f32> = (0..n).map(|_| next()).collect();
+        let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        crate::encoder::set_threads(1);
+        let one = bits(matmul(&a, &b, m, k, n, Some(&bias)));
+        crate::encoder::set_threads(3);
+        let three = bits(matmul(&a, &b, m, k, n, Some(&bias)));
+        crate::encoder::set_threads(1);
+        assert_eq!(one, three);
+    }
 }
