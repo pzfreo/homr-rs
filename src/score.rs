@@ -98,15 +98,54 @@ fn assign_parts(rows: &[MultiStaff]) -> Option<Vec<Vec<usize>>> {
         .collect()
 }
 
+/// _leading_signs: the clefs, keys or time signatures (by prefix) before the first note or
+/// rest, with the chord tokens which join them.
+pub fn leading_signs(symbols: &[Symbol], prefixes: &[&str]) -> Vec<Symbol> {
+    let has_prefix = |s: &Symbol| prefixes.iter().any(|p| s.rhythm.starts_with(p));
+    let mut result: Vec<Symbol> = Vec::new();
+    for symbol in symbols {
+        let r = &symbol.rhythm;
+        if r.starts_with("note")
+            || r.starts_with("rest")
+            || r.starts_with("measureRest")
+            || r.contains("barline")
+        {
+            break;
+        }
+        if has_prefix(symbol) {
+            if let Some(last) = result.last() {
+                if has_prefix(last)
+                    && (last.rhythm.starts_with("clef") || symbol.rhythm.starts_with("clef"))
+                {
+                    result.push(Symbol::new("chord"));
+                }
+            }
+            result.push(symbol.clone());
+        }
+    }
+    result
+}
+
 /// _measure_rests_like: rests for a staff which is hidden in a system: one per measure of
-/// the symbols another staff of the system has, with the same barlines.
-pub fn measure_rests_like(symbols: &[Symbol], is_grandstaff: bool) -> Vec<Symbol> {
+/// the symbols another staff of the system has, with the same barlines. It starts with the
+/// clefs of the hidden staff, if known, and the key and time signature of the shown staff,
+/// so the hidden part has them from its first measure on.
+pub fn measure_rests_like(
+    symbols: &[Symbol],
+    is_grandstaff: bool,
+    clefs: Option<&[Symbol]>,
+) -> Vec<Symbol> {
     let positions: &[&str] = if is_grandstaff {
         &["upper", "lower"]
     } else {
         &["upper"]
     };
-    let mut result = Vec::new();
+    let mut result: Vec<Symbol> = clefs.map(|c| c.to_vec()).unwrap_or_default();
+    result.extend(
+        leading_signs(symbols, &["keySignature", "timeSignature"])
+            .into_iter()
+            .filter(|s| s.rhythm != "chord"),
+    );
     let mut in_measure = false;
     for symbol in symbols {
         let (r, in_notes) = (
@@ -213,11 +252,17 @@ pub fn parse_staffs_with(
                 results.get(&(staff_index, voice)).cloned()
             } else {
                 // a part this system hides: a measure rest for each measure of the first
-                // staff of the system which was read
+                // staff of the system which was read, after the clefs of the first staff
+                // of the part which was read (in the order of the systems)
                 slots
                     .iter()
                     .find_map(|v| results.get(&(staff_index, *v)))
-                    .map(|shown| measure_rests_like(shown, voice_is_grandstaff))
+                    .map(|shown| {
+                        let clefs = (0..staffs.len())
+                            .find_map(|s| results.get(&(s, voice)))
+                            .map(|read| leading_signs(read, &["clef"]));
+                        measure_rests_like(shown, voice_is_grandstaff, clefs.as_deref())
+                    })
             };
             let Some(symbols) = symbols else { continue };
             result_for_voice.extend(symbols);
@@ -241,6 +286,9 @@ pub fn page_xml(
     let voices = parse_staffs_with(multi, &mut |_, staff, grand, regions| {
         let prepared = prepare_staff(staff, image, regions)?;
         let mut result: Vec<Symbol> = predict(&prepared.canvas)?;
+        // homr 1.0.0 then reads the numbers of time signatures and multirests with its digit
+        // model (read_numbers); without that model, as here, it leaves the symbols as they
+        // are, and the generator handles both forms (timeSignature/4, timeSignature3/4).
         if !grand {
             result.retain(|s| !is_lower(&s.position));
         }

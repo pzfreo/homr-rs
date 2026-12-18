@@ -118,12 +118,18 @@ def random_staff_symbols(grand):
     if rng.random() < 0.06:
         return []  # an empty staff
     E, N = '_', '.'
-    out = [EncodedSymbol('clef_G2', E, E, E, E, 'upper')]
-    if grand:
-        out += [EncodedSymbol('chord'), EncodedSymbol('clef_F4', E, E, E, E, 'lower')]
-    out.append(EncodedSymbol('keySignature_0'))
+    # The signs at the start vary, as the hidden staffs' measure rests take them over
+    out = []
+    if rng.random() < 0.9:
+        out = [EncodedSymbol(rng.choice(['clef_G2', 'clef_G2', 'clef_G2_8vb', 'clef_C3']), E, E, E, E, 'upper')]
+    if grand and rng.random() < 0.9:
+        out += [EncodedSymbol('chord')] * bool(out) + [EncodedSymbol(rng.choice(['clef_F4', 'clef_F4', 'clef_F4_8vb']), E, E, E, E, 'lower')]
+    if rng.random() < 0.85:
+        out.append(EncodedSymbol(f'keySignature_{rng.randint(-3, 3)}'))
     if rng.random() < 0.7:
-        out.append(EncodedSymbol('timeSignature/4'))
+        out.append(EncodedSymbol(f'timeSignature/{rng.choice([4, 4, 2, 8])}'))
+    if rng.random() < 0.1:
+        out += [EncodedSymbol('chord'), EncodedSymbol('clef_G2', E, E, E, E, 'upper')]
     for _ in range(rng.randint(1, 4)):
         for _ in range(rng.randint(1, 5)):
             pos = rng.choice(['upper', 'lower'] if grand else ['upper'])
