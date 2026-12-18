@@ -2580,3 +2580,22 @@ tools/record_decoder.py, tools/record_models.py and the two tools below.
 - End to end with Rust segmentation (`SEGNET=<model> check_pages`, nothing from homr but the
   staff images the transformer reads): on the 148 corpus pages 92 mask pixels of about 1.1
   billion differ in total, on 49 pages, and every page gives homr's MusicXML (or both fail).
+
+## Following homr: 33dd138 -> 1.0.0 (a48efea, 617 model), in progress
+Upstream homr released 1.0.0 on 9 Dec 2026, 147 commits past 33dd138. Reference: plain
+homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder bytes).
+- **617 model, vocabulary**: only appended to. Rhythm 278 -> 285 (octave clefs
+  clef_G2_8vb/8va and clef_F4_8vb/8va, octaveShift_8va/8vb, octaveShiftStop), articulation
+  89 -> 96 (seven combinations), slur 5 -> 17 (beamStart/beamContinue/beamStop, alone and
+  with each slur). tokens.rs equals vocabulary.py, all six tables (dump_vocab).
+- **617 decoder**: same graph, but the export names the feed-forward and output matrices
+  Gemm_N, so they are found by their biases (which keep their layer names). check_decoder
+  against native homr 1.0.0 recordings (tools/record_decoder.py): 12 test pages (clean, good
+  and careless phone photos), 132 staffs, 6,394 steps, 0 differ.
+- **617 encoder**: same network, new export: MatMul+Add became Gemm (+Reshape), every node
+  renamed, so layers are found by their weights' names. onnxruntime does not fuse its GELU
+  (as it did 509's), so it runs x * ((erf(x / sqrt 2) + 1) * 0.5) step by step; the Rust
+  kernels and the WebGPU shader now do the same. Rust encoder vs native on 12 staffs of an
+  Elgar photo: every value bit-identical (before the GELU change: max 5.7e-6 off). Adding
+  the bias first (as for the convolutions) made it worse; it is added last.
+- 509 no longer loads (vocabulary sizes are checked against tokens.rs).

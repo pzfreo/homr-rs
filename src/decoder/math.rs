@@ -107,6 +107,41 @@ impl Linear {
             pair_safe: !t.data.contains(&128),
         })
     }
+    /// A feed-forward or output matrix found by its bias: the Add that adds it, back through
+    /// the output scale and cast to the MatMulInteger. 617's export names these
+    /// matrices Gemm_N; the biases keep their layer names in every model.
+    pub fn by_bias(g: &Graph, bias: &str) -> Result<Self, String> {
+        let add = g
+            .nodes
+            .iter()
+            .find(|n| n.op == "Add" && n.inputs.iter().any(|i| i == bias))
+            .ok_or_else(|| format!("bias missing: {bias}"))?;
+        let mut node = g.producer(
+            add.inputs
+                .iter()
+                .find(|i| *i != bias)
+                .ok_or("bias add input")?,
+        )?;
+        for _ in 0..4 {
+            if node.op == "MatMulInteger" {
+                let mut linear = Self::load(
+                    g,
+                    node.inputs.get(1).ok_or("matmul weight input")?,
+                    Some(bias),
+                )?;
+                linear.kind = if bias.contains("to_logits") {
+                    Phase::Heads
+                } else if bias.contains(".ff.0.") {
+                    Phase::FfIn
+                } else {
+                    Phase::FfOut
+                };
+                return Ok(linear);
+            }
+            node = g.producer(node.inputs.first().ok_or("matmul path input")?)?;
+        }
+        Err(format!("no matmul before {bias}"))
+    }
     pub fn named(g: &Graph, name: &str, bias: Option<&str>) -> Result<Self, String> {
         let node = g
             .nodes

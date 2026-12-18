@@ -386,6 +386,13 @@ const DYNAMICS: [&str; 18] = [
 pub const DYNAMICS_MODIFIER: [&str; 9] = [
     "piu", "dolce", "poco", "espress", "subito", "atempo", "leggiero", "pocopiu", "sempre",
 ];
+/// Clefs with a small 8 above (8va) or below (8vb); pitches stay written pitches.
+pub const OCTAVE_CLEFS: [&str; 4] = ["clef_G2_8vb", "clef_G2_8va", "clef_F4_8vb", "clef_F4_8va"];
+/// An octave shift lasts until octaveShiftStop or the end of the staff.
+pub const OCTAVE_SHIFTS: [&str; 2] = ["octaveShift_8va", "octaveShift_8vb"];
+pub const OCTAVE_SHIFT_STOP: &str = "octaveShiftStop";
+/// All multirests; homr's digit reader reads the number of measures.
+pub const MULTIREST: &str = "rest_2m";
 
 /// build_rhythm(): the rhythm tokens in order (index = token number).
 pub fn rhythm_vocab() -> Vec<String> {
@@ -435,6 +442,14 @@ pub fn rhythm_vocab() -> Vec<String> {
     r.extend(kern.iter().map(|k| format!("rest_{k}")));
     r.extend(irregular.iter().map(|k| format!("rest_{k}")));
     r.extend(DYNAMICS.iter().map(|d| format!("dynamic_{d}")));
+    // Octave clefs and octave shifts, appended last (homr keeps earlier indices).
+    r.extend(
+        OCTAVE_CLEFS
+            .iter()
+            .chain(&OCTAVE_SHIFTS)
+            .map(|s| s.to_string()),
+    );
+    r.push(OCTAVE_SHIFT_STOP.into());
     r
 }
 
@@ -452,11 +467,22 @@ pub fn position_vocab() -> Vec<String> {
         .collect()
 }
 
+pub const SLURS: [&str; 3] = ["slurStart_slurStop", "slurStart", "slurStop"];
+/// The state of a note's primary beam; secondary beams follow from the durations.
+pub const BEAMS: [&str; 3] = ["beamStart", "beamContinue", "beamStop"];
+
+/// build_slur(): slurs and beams share a branch, beams appended after the slurs.
 pub fn slur_vocab() -> Vec<String> {
-    [NONOTE, EMPTY, "slurStart_slurStop", "slurStart", "slurStop"]
+    let mut v: Vec<String> = [NONOTE, EMPTY]
         .iter()
+        .chain(&SLURS)
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    for beam in BEAMS {
+        v.push(beam.into());
+        v.extend(SLURS.iter().map(|s| format!("{beam}_{s}")));
+    }
+    v
 }
 
 pub fn pitch_vocab() -> Vec<String> {
@@ -477,6 +503,20 @@ pub fn articulation_vocab() -> Vec<String> {
     let mut a: Vec<String> = vec![NONOTE.into(), EMPTY.into()];
     a.extend(lieder.split(' ').map(|s| s.to_string()));
     a.extend(DYNAMICS_MODIFIER.iter().map(|d| format!("dynamic_{d}")));
+    // Combinations found in PDMX and Lieder, appended last.
+    a.extend(
+        [
+            "accent_accentStrong_tremolo",
+            "accent_arpeggiate_staccatissimo",
+            "accent_fermata_trill",
+            "fermata_mordent_staccato_trill",
+            "fermata_staccatissimo",
+            "mordent_staccato",
+            "mordent_trill",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
     a
 }
 
