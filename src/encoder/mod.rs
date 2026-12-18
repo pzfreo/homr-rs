@@ -7,6 +7,8 @@ pub mod kernels;
 mod parallel;
 #[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
 mod simd;
+#[cfg(target_arch = "aarch64")]
+mod sme;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 

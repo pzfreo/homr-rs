@@ -339,7 +339,11 @@ pub(super) unsafe fn product(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    product_threads(a, b, out, m, k, n, bias);
+    if super::sme::available() {
+        super::sme::product(a, b, out, m, k, n, bias);
+    } else {
+        product_threads(a, b, out, m, k, n, bias);
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
     product_tiles(a, b, out, m, k, n, bias, |a, b, c| madd(a, b, c));
 }
