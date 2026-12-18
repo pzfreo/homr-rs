@@ -29,8 +29,10 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
     #[cfg(not(target_arch = "wasm32"))]
     crate::decoder::activation::fma(a, b, c)
 }
+/// GELU as 617's encoder graph has it, which onnxruntime runs unfused:
+/// x * ((erf(x / sqrt 2) + 1) * 0.5).
 pub fn gelu(x: f32) -> f32 {
-    crate::decoder::activation::gelu(x)
+    x * ((erf(x / std::f32::consts::SQRT_2) + 1.0) * 0.5)
 }
 pub fn erf(x: f32) -> f32 {
     crate::decoder::activation::erf(x)

@@ -39,7 +39,7 @@ A page goes through segmentation, the encoder, and the Rust decoder.
     preprocess::tile_origins / tile_input         // -> segnet input tiles
       [segnet] -> per-tile argmax class maps
     preprocess::merge_tiles, masks, postprocess   // -> masks (noise filtered, staff strengthened)
-    page::analyse_page(&masks)                    // -> staffs and systems (MultiStaffs)
+    page::analyse_page(&masks, &relation_models)  // -> staffs and systems (MultiStaffs)
     staff_image::prepare_staff(&staff, &gray, ..) // -> the transformer's canvas + mapping back
     staff_image::to_model_input(&canvas)          // -> encoder input
     encoder.encode(&image)?                     // -> context: 1280 * 512 f32 values
@@ -63,8 +63,9 @@ let steps = decoder.generate(&context)?;
 The input is 256*1280 normalized float32 values from
 `staff_image::to_model_input`, in [1,1,256,1280] order; the output is a
 [1280,512] context. This fixed executor supports homr's
-`encoder_pytorch_model_509-2293bba14bfea47d9d28411339362af15fce4c31.onnx`
-(the 465 encoder has the same graph and loads too), not arbitrary ONNX graphs. It shares the protobuf reader at `src/onnx.rs`.
+`encoder_pytorch_model_617-b37c78a93962ecd3b4d64c17c1e4e9452e695497.onnx`
+(homr 1.0.0's; its layers are found by their weights' names, and GELU follows the
+graph's own unfused arithmetic), not arbitrary ONNX graphs. It shares the protobuf reader at `src/onnx.rs`.
 Native uses NEON fused arithmetic. The optional fused WASM artifact uses the
 same fused-host probe as the decoder. Strict SIMD128 emulates fused rounding,
 including halfway double-rounding and subnormal cases; it is substantially
@@ -294,8 +295,9 @@ For individual steps, create `decoder.session(&encoder_output)?`, then call
 position, articulation, slur. `generate` includes the EOS step for checking;
 `Step::symbol` removes it. Generation stops at rhythm EOS (2), or 608 steps.
 
-This executor supports homr's `decoder_pytorch_model_509-2293bba14bfea47d9d28411339362af15fce4c31.onnx`
-graph (the 465 one differs only in its vocabulary sizes, 260/62 instead of 278/89), not arbitrary ONNX networks. It follows the native arm64 ONNX Runtime
+This executor supports homr's `decoder_pytorch_model_617-b37c78a93962ecd3b4d64c17c1e4e9452e695497.onnx`
+graph (vocabulary sizes 285/72/7/5/96/17; the feed-forward and output matrices are found by
+their biases, as 617's export names them Gemm_N), not arbitrary ONNX networks. It follows the native arm64 ONNX Runtime
 1.31.0 default CPU kernels, including KleidiAI's fused quantization semantics.
 No runtime dependencies were added. Native int8 multiplication uses NEON/dotprod
 where available; WASM uses SIMD128; other native targets have a portable path.
@@ -395,8 +397,23 @@ resizes differently):
 python -I tools/dump_segnet.py <homr dir> seg <page images...>     # image, segnet tiles, homr's masks
 python -I tools/run_corpus.py <homr dir> refs <page images...>     # homr's MusicXML or its error
 python -I tools/dump_canvases.py <homr dir> canv <page images...>  # homr's staff images
-cargo run --release --bin check_pages -- seg refs canv <encoder.onnx> <decoder.onnx> [page names...]
+cargo run --release --bin check_pages -- seg refs canv <encoder.onnx> <decoder.onnx> \
+  <staff_pieces.onnx> <staff_relations.onnx> [page names...]
+# the page side only (no transformer, no MusicXML), with homr's crops for the relation models:
+CROPS=1 python -I tools/dump_canvases.py <homr dir> canv <page images...>
+PAGES_ONLY=1 cargo run --release --features system-tan --bin check_pages -- seg - canv - - \
+  <staff_pieces.onnx> <staff_relations.onnx> [page names...]
+cargo run --release --bin check_relations -- <staff_pieces.onnx> <staff_relations.onnx> canv
 ```
+
+homr 1.0 groups staffs with two small CNNs (`homr/staff_relations/*.onnx`, read by
+`relnet.rs`): one joins pieces of a staff, the other says whether two staffs above each
+other are separate, in one system, or a grand staff. `check_pages` compares every step of
+it with what dump_canvases.py recorded of homr (single staffs, pairs, the models' inputs and
+probabilities, the systems, the systems after repair, each staff image's region of the
+page); `check_relations` runs the models on homr's own inputs. The `system-tan` feature
+makes np.tan the system's tan, as numpy's: the libm crate's (the default, the same on every
+platform) differs from it in the last bit and moves staffs by about 1e-13 px.
 
 `check_pages` redoes everything after segmentation in Rust (autocrop, CLAHE,
 tile merging, masks, staff detection, system repair, staff images, the

@@ -98,15 +98,52 @@ fn assign_parts(rows: &[MultiStaff]) -> Option<Vec<Vec<usize>>> {
         .collect()
 }
 
+/// _leading_signs: the clefs, keys or time signatures (by prefix) before the first note or
+/// rest, with the chord tokens which join them.
+pub fn leading_signs(symbols: &[Symbol], prefixes: &[&str]) -> Vec<Symbol> {
+    let is = |s: &Symbol| prefixes.iter().any(|p| s.rhythm.starts_with(p));
+    let mut result: Vec<Symbol> = Vec::new();
+    for symbol in symbols {
+        let r = &symbol.rhythm;
+        if r.starts_with("note")
+            || r.starts_with("rest")
+            || r.starts_with("measureRest")
+            || r.contains("barline")
+        {
+            break;
+        }
+        if is(symbol) {
+            if let Some(last) = result.last() {
+                if is(last) && (last.rhythm.starts_with("clef") || r.starts_with("clef")) {
+                    result.push(Symbol::new("chord"));
+                }
+            }
+            result.push(symbol.clone());
+        }
+    }
+    result
+}
+
 /// _measure_rests_like: rests for a staff which is hidden in a system: one per measure of
-/// the symbols another staff of the system has, with the same barlines.
-pub fn measure_rests_like(symbols: &[Symbol], is_grandstaff: bool) -> Vec<Symbol> {
+/// the symbols another staff of the system has, with the same barlines. It starts with the
+/// clefs of the hidden staff, if known, and the key and time signature of the shown staff,
+/// so the hidden part has them from its first measure on.
+pub fn measure_rests_like(
+    symbols: &[Symbol],
+    is_grandstaff: bool,
+    clefs: &[Symbol],
+) -> Vec<Symbol> {
     let positions: &[&str] = if is_grandstaff {
         &["upper", "lower"]
     } else {
         &["upper"]
     };
-    let mut result = Vec::new();
+    let mut result: Vec<Symbol> = clefs.to_vec();
+    result.extend(
+        leading_signs(symbols, &["keySignature", "timeSignature"])
+            .into_iter()
+            .filter(|s| s.rhythm != "chord"),
+    );
     let mut in_measure = false;
     for symbol in symbols {
         let (r, in_notes) = (
@@ -163,6 +200,7 @@ pub fn parse_staffs_with(
                         r.staffs.iter().zip(&r.grand).map(|(s, &g)| MultiStaff {
                             staffs: vec![s.clone()],
                             grand: vec![g],
+                            certain: false,
                         })
                     })
                     .collect();
@@ -183,12 +221,7 @@ pub fn parse_staffs_with(
         .find(|r| r.staffs.len() == number_of_voices)
         .map(|r| r.grand.clone())
         .ok_or("StopIteration")?;
-    let regions = Regions {
-        centers: staffs
-            .iter()
-            .flat_map(|r| r.staffs.iter().map(|s| (s.min_y, s.max_y)))
-            .collect(),
-    };
+    let regions = Regions::new(staffs.iter().flat_map(|r| r.staffs.iter()));
     let mut i = 0;
     let mut results: std::collections::HashMap<(usize, usize), Vec<Symbol>> =
         std::collections::HashMap::new();
@@ -213,11 +246,18 @@ pub fn parse_staffs_with(
                 results.get(&(staff_index, voice)).cloned()
             } else {
                 // a part this system hides: a measure rest for each measure of the first
-                // staff of the system which was read
+                // staff of the system which was read, after the clefs this part has where
+                // it is shown first (the lowest system index)
                 slots
                     .iter()
                     .find_map(|v| results.get(&(staff_index, *v)))
-                    .map(|shown| measure_rests_like(shown, voice_is_grandstaff))
+                    .map(|shown| {
+                        let clefs = (0..parts.len())
+                            .find_map(|k| results.get(&(k, voice)))
+                            .map(|r| leading_signs(r, &["clef"]))
+                            .unwrap_or_default();
+                        measure_rests_like(shown, voice_is_grandstaff, &clefs)
+                    })
             };
             let Some(symbols) = symbols else { continue };
             result_for_voice.extend(symbols);

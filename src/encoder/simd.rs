@@ -114,6 +114,7 @@ macro_rules! binary {
 binary!(add, vaddq_f32, f32x4_add);
 binary!(sub, vsubq_f32, f32x4_sub);
 binary!(mul, vmulq_f32, f32x4_mul);
+binary!(div, vdivq_f32, f32x4_div);
 binary!(min, vminq_f32, f32x4_min);
 binary!(max, vmaxq_f32, f32x4_max);
 #[inline(always)]
@@ -246,11 +247,15 @@ pub(super) unsafe fn activation(x: &mut [f32], gelu: bool) {
     for i in (0..n).step_by(4) {
         let value = load(x.as_ptr().add(i));
         let result = if gelu {
+            // As 617's encoder graph: x * ((erf(x / sqrt 2) + 1) * 0.5), unfused.
             mul(
-                mul(splat(0.5), value),
-                add(
-                    erf_vec(mul(value, splat(std::f32::consts::FRAC_1_SQRT_2))),
-                    splat(1.0),
+                value,
+                mul(
+                    add(
+                        erf_vec(div(value, splat(std::f32::consts::SQRT_2))),
+                        splat(1.0),
+                    ),
+                    splat(0.5),
                 ),
             )
         } else {
