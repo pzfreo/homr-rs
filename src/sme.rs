@@ -1,14 +1,14 @@
-//! The encoder's matrix products on Arm's Scalable Matrix Extension (SME), where the
-//! processor has it (Apple M4 and later, natively): each 32x32 block of the output is
-//! four 16x16 ZA tiles, and FMOPA adds one outer product per K value. Every value is the
-//! same fused multiply-add chain as `simd::product_tiles` (ascending K, from the bias or
-//! zero): FMOPA rounds each product-sum once, as FMLA does, so the bits are the same.
+//! Matrix products (the encoder's) and convolutions (segnet's) on Arm's Scalable Matrix
+//! Extension (SME), where the processor has it (Apple M4 and later, natively): each 32x32
+//! block of the output is four 16x16 ZA tiles, and FMOPA adds one outer product per K
+//! value. FMOPA rounds each product-sum once, as FMLA does, so every value is the same
+//! fused multiply-add chain as the NEON kernels', in the same order: the bits are the same.
 use std::arch::asm;
 use std::sync::OnceLock;
 
 /// The processor can run streaming SME code with a 512-bit vector length (16 floats),
 /// which the kernel's layout assumes.
-pub(super) fn available() -> bool {
+pub(crate) fn available() -> bool {
     static SME: OnceLock<bool> = OnceLock::new();
     *SME.get_or_init(|| {
         if std::env::var_os("HOMR_NO_SME").is_some() || !has_sme() {
@@ -64,8 +64,9 @@ fn has_sme() -> bool {
 }
 
 /// out = a [m x k] * b [k x n], each value's chain starting from `bias` (if given) or
-/// zero. Row blocks are shared among `super::threads()` threads.
-pub(super) fn product(
+/// zero. Row blocks are shared among `threads` threads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn product(
     a: &[f32],
     b: &[f32],
     out: &mut [f32],
@@ -73,6 +74,7 @@ pub(super) fn product(
     k: usize,
     n: usize,
     bias: Option<&[f32]>,
+    threads: usize,
 ) {
     if m == 0 || n == 0 {
         return;
@@ -106,7 +108,7 @@ pub(super) fn product(
         }
     }
     let blocks = m.div_ceil(32);
-    let threads = super::threads().clamp(1, blocks);
+    let threads = threads.clamp(1, blocks);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out_addr = out.as_mut_ptr() as usize;
     let work = || {
@@ -237,6 +239,87 @@ unsafe fn block32(a: *const f32, b: *const f32, k: usize, start: *const f32, out
     );
 }
 
+/// A convolution's weights for `conv_block`: [block of 32 output channels][K][32], K being
+/// (input channel, ky, kx) in that order, zero beyond `oc`. `weights` is [oc][K].
+pub(crate) fn pack_conv(weights: &[f32], oc: usize, kk: usize) -> Vec<f32> {
+    let blocks = oc.div_ceil(32);
+    let mut packed = vec![0.0f32; blocks * kk * 32];
+    for o in 0..oc {
+        for (t, w) in weights[o * kk..][..kk].iter().enumerate() {
+            packed[((o / 32) * kk + t) * 32 + o % 32] = *w;
+        }
+    }
+    packed
+}
+
+/// 32 output channels by two 16-column stretches of output, each value from zero the fused
+/// chain over K of weight x input: `w` is one block of `pack_conv` ([K][32]), `seg0` and
+/// `seg1` the input for K = 0 of each stretch, `offs[t]` how far on (in floats) the 16
+/// inputs for K = t are. `out` gets [32 channels][32]: stretch 0's 16 columns, then 1's.
+///
+/// # Safety
+/// SME is available; `w` holds kk x 32 floats, every `seg + offs[t]` 16, `out` 32 x 32.
+pub(crate) unsafe fn conv_block(
+    w: *const f32,
+    seg0: *const f32,
+    seg1: *const f32,
+    offs: *const usize,
+    kk: usize,
+    out: *mut f32,
+) {
+    asm!(
+        ".arch_extension sme",
+        "smstart",
+        "ptrue p0.s",
+        "zero {{za}}",
+        "2:",
+        "ldr x13, [{offs}], #8",
+        "ld1w {{z0.s}}, p0/z, [{w}]",
+        "ld1w {{z1.s}}, p0/z, [{w}, #1, mul vl]",
+        "ld1w {{z2.s}}, p0/z, [{seg0}, x13, lsl #2]",
+        "ld1w {{z3.s}}, p0/z, [{seg1}, x13, lsl #2]",
+        "fmopa za0.s, p0/m, p0/m, z0.s, z2.s",
+        "fmopa za1.s, p0/m, p0/m, z0.s, z3.s",
+        "fmopa za2.s, p0/m, p0/m, z1.s, z2.s",
+        "fmopa za3.s, p0/m, p0/m, z1.s, z3.s",
+        "add {w}, {w}, #128",
+        "subs {kk}, {kk}, #1",
+        "b.ne 2b",
+        "mov w12, #0",
+        "mov x10, {out}",
+        "3:",
+        "st1w {{za0h.s[w12, 0]}}, p0, [x10]",
+        "add x11, x10, #64",
+        "st1w {{za1h.s[w12, 0]}}, p0, [x11]",
+        "add x11, x10, #2048",
+        "st1w {{za2h.s[w12, 0]}}, p0, [x11]",
+        "add x11, x11, #64",
+        "st1w {{za3h.s[w12, 0]}}, p0, [x11]",
+        "add x10, x10, #128",
+        "add w12, w12, #1",
+        "cmp w12, #16",
+        "b.lt 3b",
+        "smstop",
+        w = inout(reg) w => _,
+        offs = inout(reg) offs => _,
+        kk = inout(reg) kk => _,
+        seg0 = in(reg) seg0,
+        seg1 = in(reg) seg1,
+        out = in(reg) out,
+        out("x10") _, out("x11") _, out("x12") _, out("x13") _,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+        out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _,
+        out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _,
+        out("v30") _, out("v31") _,
+        out("p0") _, out("p1") _, out("p2") _, out("p3") _, out("p4") _, out("p5") _,
+        out("p6") _, out("p7") _, out("p8") _, out("p9") _, out("p10") _, out("p11") _,
+        out("p12") _, out("p13") _, out("p14") _, out("p15") _,
+        options(nostack),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,10 +346,8 @@ mod tests {
             let b: Vec<f32> = (0..k * n).map(|_| next()).collect();
             let bias: Vec<f32> = (0..n).map(|_| next()).collect();
             for bias in [None, Some(&bias[..])] {
-                crate::encoder::set_threads(threads);
                 let mut out = vec![f32::NAN; m * n];
-                product(&a, &b, &mut out, m, k, n, bias);
-                crate::encoder::set_threads(1);
+                product(&a, &b, &mut out, m, k, n, bias, threads);
                 for i in 0..m {
                     for j in 0..n {
                         let mut c = bias.map_or(0.0, |b| b[j]);

@@ -339,8 +339,8 @@ pub(super) unsafe fn product(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if super::sme::available() {
-        super::sme::product(a, b, out, m, k, n, bias);
+    if crate::sme::available() {
+        crate::sme::product(a, b, out, m, k, n, bias, super::threads());
     } else {
         product_threads(a, b, out, m, k, n, bias);
     }
