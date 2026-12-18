@@ -2599,3 +2599,58 @@ homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder by
   Elgar photo: every value bit-identical (before the GELU change: max 5.7e-6 off). Adding
   the bias first (as for the convolutions) made it worse; it is added last.
 - 509 no longer loads (vocabulary sizes are checked against tokens.rs).
+
+### MusicXML generator (homr/music_xml, music_xml_generator.py at 1.0.0), checked
+- Ported as homr structures it: `src/music_xml/` (model, tokens, builder, passes,
+  accidentals, tuplets, mapping, writer); `musicxml.rs` keeps the ElementTree and the entry
+  points. The builder lays a part's token groups out into measures (octave clefs and
+  octave shifts give sounding pitches, shifts stop at the end of a staff; multirests are
+  written as that many measures; time signatures with or without a numerator; a page can
+  continue the previous page's time signatures), then homr's passes: voices rebalanced per
+  staff, ties from slurs (each held notehead of a tied chord), printed accidentals from the
+  sounding pitches, stems where a staff has two voices, beams from the 617 model's primary
+  beam states (per model position, across barlines and staves, hooks and secondary beams
+  from the durations), tuplets per voice, and a short pickup's measure rests. The writer
+  writes voice by voice with backups and forwards. homr's reader.py (MusicXML -> model) is
+  only used by its training and isn't ported; neither are large_page/metronome/tempo.
+- tokens.rs: octaves_of_clef, octaves_of_shift, transpose_octaves, split_slur_and_beam;
+  remove_tuplet leaves a multirest (rest_5m) alone. parse_staffs: a hidden staff's measure
+  rests start with the part's clefs (`leading_signs`) and the shown staff's key and time.
+- homr 1.0.0 reads time signature numerators and multirest counts with a digit model
+  (number_recognition.read_numbers). The reference runs without it, as required, so homr
+  leaves the symbols as they are (timeSignature/4, rest_2m); the generator's paths for read
+  numbers (timeSignature3/4, rest_7m) and inherited time signatures are covered by the fuzz.
+- **Real pages** (tools/dump_gen_cases.py, native homr 1.0.0, OpenCV 4.11.0.86, Pillow
+  12.3, onnxruntime 1.31.0): of the 240 bench pages, homr reads 227 (13 fail in page
+  analysis: 7 "inv_scale_x > 0" in cv2.resize, 4 "No staffs found", 2 "No noteheads or
+  clefs found"). generate_xml **227/227 byte-identical**, remove_duplicated_symbols and
+  restore_unmarked_triplets 797/797 the same symbols. Beams on 205 pages, octave clefs on
+  73, octave shifts on 7, tuplets on 101, ties on 148. `CHAIN=1` makes the pages of each
+  score continue the previous page's time signatures (last_time_signatures, as run_homr
+  does): **191/191 byte-identical** (32 of them changed by the inheritance).
+- **The 12 recorded pages** (tools/record_decoder.py's recordings in h617/rec were made with
+  OpenCV 5.1.0, Pillow 13.0.0, onnxruntime 1.32.0): captured again in that environment, the
+  file homr writes equals the recording's native.musicxml on all 12, and the Rust generator
+  gives it byte-identically, **12/12** (in the pinned environment page analysis differs, as
+  noted above for Pillow 13, so those files differ from the recordings in image positions
+  and, on 3 pages, in symbols).
+- **Fuzz** (tools/fuzz_gen.py, seed 1: beams alone and with slurs, wrong beam states, beams
+  crossing staves, grace beams, octave clefs and shifts, rest_2m..rest_10m, the seven new
+  articulation combinations, numerators, 25% with inherited time signatures, short pickups
+  against an empty first measure, tied chords, two voices on one altered note, a quarter on
+  voices without the clean-up): **600/600 byte-identical** (one is a KeyError in homr and the
+  Rust, a grace note_12G), clean-up functions 790/790; TRIPLETS=1 (seed 2) 200/200.
+- The check catches deliberate breaks of 10 rules (cross-staff beams, the beam's voice on a
+  tie, shifted pitches, inherited time, one sign for unison voices, the last newline,
+  tied chords, the multirest count, the pickup rest's minimum, the barline's forward): 15 to
+  457 of the 600 fuzz cases differ for each, 0 to 92 of the real ones.
+- parse_staffs (`PARSE=1 tools/synth_systems.py` against homr 1.0.0, 3,000 pages, the stand-in
+  transformer now varies the signs at a staff's start): `check_parse` 5,976/5,976 runs
+  identical, 469 with hidden staffs' measure rests. Taking the clefs from the last staff
+  instead of the first, no clefs, or no time signature make 267 to 411 differ; the chord
+  token rule cannot differ (with clefs only, the sign before is always a clef).
+- API: `generate_xml(voices, title)` and `generate_xml_with(voices, title, XmlOptions)` are
+  unchanged; new `generate_xml_inherited(voices, title, &[Option<TimeSignature>], opts)` and
+  `last_time_signatures(xml)`. `score::measure_rests_like` takes the hidden staff's clefs
+  (`Option<&[Symbol]>`); new `score::leading_signs`. The 33dd138 generator's private
+  functions are gone.
