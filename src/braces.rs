@@ -1,5 +1,7 @@
-//! Braces, brackets and grand staffs: from staffs to homr's MultiStaffs
-//! (homr/brace_dot_detection.py, model.py: MultiStaff, Staff.merge).
+//! homr's MultiStaff and Staff.merge / Staff.split (model.py), and homr 33dd138's
+//! braces, brackets and grand staffs (brace_dot_detection.py, `multi_staffs`). homr 1.0
+//! deleted brace_dot_detection.py and groups staffs with its staff relation models
+//! (relations.rs); `multi_staffs` is kept because Partsong's own grouping still uses it.
 
 use crate::npmath::{np_mean, py_round};
 use crate::raster::{ellipse_kernel, fill_poly, morph, subtract};
@@ -156,11 +158,13 @@ fn connections_at_lines(s1: &Staff, s2: &Staff, u1: f64, brace_dot: &[Shape]) ->
         .collect()
 }
 
-/// A MultiStaff: indices of its staffs (into the merged list) and connections.
+/// A MultiStaff: its staffs (top to bottom), which of them are grand staffs, and whether
+/// homr's staff relation model is sure that they belong together (homr 1.0).
 #[derive(Clone, Debug)]
 pub struct MultiStaff {
     pub staffs: Vec<Staff>,
     pub grand: Vec<bool>,
+    pub certain: bool,
 }
 
 /// Staff.merge into a grand staff: the grid points both staffs have (by rounded x).
@@ -216,7 +220,8 @@ pub fn split_staff(s: &Staff) -> Option<(Staff, Staff)> {
     Some((part(0..LINES), part(LINES..2 * LINES)))
 }
 
-/// find_braces_brackets_and_grand_staff_lines: staffs (top to bottom) into MultiStaffs.
+/// find_braces_brackets_and_grand_staff_lines (homr 33dd138): staffs (top to bottom) into
+/// MultiStaffs.
 pub fn multi_staffs(
     staffs: &[Staff],
     symbols: &[u8],
@@ -336,6 +341,7 @@ fn create_grandstaffs(
     let plain = || MultiStaff {
         staffs: idx.iter().map(|&i| staffs[i].clone()).collect(),
         grand: vec![false; idx.len()],
+        certain: false,
     };
     if idx.len() < 2 {
         return Ok(plain());
@@ -391,6 +397,7 @@ fn create_grandstaffs(
     let mut out = MultiStaff {
         staffs: vec![],
         grand: vec![],
+        certain: false,
     };
     let mut i = 0;
     while i < idx.len() {
@@ -411,5 +418,6 @@ fn create_grandstaffs(
     Ok(MultiStaff {
         staffs: z.iter().map(|p| p.0.clone()).collect(),
         grand: z.iter().map(|p| p.1).collect(),
+        certain: false,
     })
 }

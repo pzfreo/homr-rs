@@ -44,6 +44,7 @@ fn staffs(v: &Value) -> Vec<MultiStaff> {
             MultiStaff {
                 grand: items.iter().map(|s| s.1).collect(),
                 staffs: items.into_iter().map(|s| s.0).collect(),
+                certain: false,
             }
         })
         .collect()

@@ -3,7 +3,8 @@ Pages of staffs grouped into systems the way homr's detection can get them wrong
 homr's repair_systems on each: a voice and a piano, grand staffs only, quartets of
 single staffs, a layout which changes on the page; with grand staffs whose brace was
 missed, systems joined by a crease, staffs hidden in some systems, a stray staff at the
-end, singles wrongly paired, nothing grouped at all. Written as one json file per case
+end, singles wrongly paired, nothing grouped at all; and systems which the staff relation
+model is sure about (homr 1.0: MultiStaff.certain). Written as one json file per case
 (the grouped staffs and homr's result, or the error), for the `check_systems` binary.
 PARSE=1 also runs homr's parse_staffs on the repaired systems, with the transformer
 replaced by random symbols for each staff (recorded, in homr's calling order), for the
@@ -97,7 +98,9 @@ def grouped(true_systems):
     if rng.random() < 0.12 and len(rows) > 2:  # rows not in order down the page (MultiStaff sorts its own staffs)
         i = rng.randrange(len(rows) - 2)
         rows[i:i + 3] = rows[i:i + 3][::-1]
-    return [MultiStaff(r, []) for r in rows]
+    # homr 1.0: the staff relation model is sure about some systems of several staffs
+    certain_rate = rng.choice([0.0, 0.0, 0.5, 1.0])
+    return [MultiStaff(r, [], certain=len(r) > 1 and rng.random() < certain_rate) for r in rows]
 
 
 def dump(rows):
@@ -135,11 +138,12 @@ def random_staff_symbols(grand):
 stats = {"ok": 0, "error": 0, "changed": 0, "regrouped by pattern": 0, "single staff dropped": 0, "every staff on its own": 0, "staffs hidden in some systems": 0}
 for n in range(count):
     rows = grouped(page())
-    case = {"input": dump(rows)}
+    case = {"input": dump(rows), "input_certain": [row.certain for row in rows]}
     try:
         with contextlib.redirect_stderr(io.StringIO()) as log:
             result = repair_systems(debug, rows)
         case["output"] = dump(result)
+        case["output_certain"] = [row.certain for row in result]
         if PARSE:
             calls = []
 

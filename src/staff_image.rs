@@ -14,25 +14,40 @@ use crate::warp::{
 pub const CANVAS_W: usize = 1280;
 pub const CANVAS_H: usize = 256;
 
-/// StaffRegions: the (min_y, max_y) of every staff on the page.
+/// StaffRegions: the extent (min_x, max_x, min_y, max_y) of every staff on the page. Only
+/// staffs which overlap a staff horizontally limit its region (homr 1.0).
 pub struct Regions {
-    pub centers: Vec<(f64, f64)>,
+    pub extents: Vec<(f64, f64, f64, f64)>,
 }
 
 impl Regions {
-    fn above(&self, y: f64) -> f64 {
-        self.centers
+    pub fn new<'a>(staffs: impl IntoIterator<Item = &'a Staff>) -> Regions {
+        Regions {
+            extents: staffs
+                .into_iter()
+                .map(|s| (s.min_x, s.max_x, s.min_y, s.max_y))
+                .collect(),
+        }
+    }
+    /// the staffs which overlap the staff horizontally
+    fn beside<'a>(&'a self, staff: &'a Staff) -> impl Iterator<Item = &'a (f64, f64, f64, f64)> {
+        self.extents
             .iter()
-            .filter(|c| c.0 < y)
-            .map(|c| c.1)
+            .filter(|o| !(o.0 > staff.max_x || staff.min_x > o.1))
+    }
+    /// get_start_of_closest_staff_above
+    fn above(&self, staff: &Staff) -> f64 {
+        self.beside(staff)
+            .filter(|o| o.2 < staff.min_y)
+            .map(|o| o.3)
             .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
             .unwrap_or(0.0)
     }
-    fn below(&self, y: f64) -> f64 {
-        self.centers
-            .iter()
-            .filter(|c| c.1 > y)
-            .map(|c| c.0)
+    /// get_start_of_closest_staff_below
+    fn below(&self, staff: &Staff) -> f64 {
+        self.beside(staff)
+            .filter(|o| o.3 > staff.max_y)
+            .map(|o| o.2)
             .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))))
             .unwrap_or(1e12)
     }
@@ -400,6 +415,8 @@ impl StaffMapping {
 
 pub struct PreparedStaff {
     pub canvas: Gray,
+    /// the part of the page the staff image is cut from (homr's _calculate_region)
+    pub region: [i64; 4],
     /// the staff in the coordinates of the cropped, scaled staff image
     pub staff: Staff,
     pub mapping: StaffMapping,
@@ -410,30 +427,27 @@ pub fn prepare_staff_image(staff: &Staff, image: &Gray, regions: &Regions) -> Re
     Ok(prepare_staff(staff, image, regions)?.canvas)
 }
 
+/// _calculate_region: the part of the page (x0, y0, x1, y1) a staff image is cut from. Only
+/// staffs which overlap this one horizontally limit it (homr 1.0), so a bigger staff beside it
+/// (two columns) no longer turns the crop upside down; a tilted staff above or below which
+/// reaches into this one still cuts it, as in homr.
+pub fn staff_region(staff: &Staff, regions: &Regions) -> [i64; 4] {
+    let u = unit_size(staff);
+    [
+        py_int(staff.min_x - 2.0 * u),
+        py_int((staff.min_y - 4.0 * u).max(regions.above(staff))),
+        py_int(staff.max_x + 2.0 * u),
+        py_int((staff.max_y + 4.0 * u).min(regions.below(staff))),
+    ]
+}
+
 /// prepare_staff_image with the transformed staff and the mapping back to the page.
 pub fn prepare_staff(
     staff: &Staff,
     image: &Gray,
     regions: &Regions,
 ) -> Result<PreparedStaff, String> {
-    let u = unit_size(staff);
-    // A neighbour's limits trim the margin, never the staff itself: a bigger
-    // staff beside this one (two columns) is above and below it at once, and
-    // the crop came out upside down. (As homr where they don't overlap.)
-    let region = [
-        py_int(staff.min_x - 2.0 * u),
-        py_int(
-            (staff.min_y - 4.0 * u)
-                .max(regions.above(staff.min_y))
-                .min(staff.min_y),
-        ),
-        py_int(staff.max_x + 2.0 * u),
-        py_int(
-            (staff.max_y + 4.0 * u)
-                .min(regions.below(staff.max_y))
-                .max(staff.max_y),
-        ),
-    ];
+    let region = staff_region(staff, regions);
     if region[3] <= region[1] || region[2] <= region[0] {
         return Err(format!("staff has no area: {region:?}"));
     }
@@ -495,6 +509,7 @@ pub fn prepare_staff(
     };
     Ok(PreparedStaff {
         canvas,
+        region,
         staff: staff2,
         mapping,
     })
@@ -534,9 +549,7 @@ mod tests {
         let page = Gray::new(1600, 800, 255);
         let me = staff(100.0, 700.0, 300.0, 10.0);
         let beside = staff(900.0, 1500.0, 290.0, 25.0);
-        let regions = Regions {
-            centers: vec![(me.min_y, me.max_y), (beside.min_y, beside.max_y)],
-        };
+        let regions = Regions::new([&me, &beside]);
         let prepared = prepare_staff(&me, &page, &regions).unwrap();
         assert!(prepared.canvas.w > 0 && prepared.canvas.h > 0);
     }

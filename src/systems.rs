@@ -23,18 +23,23 @@ struct Node {
 #[derive(Clone)]
 struct System {
     nodes: Vec<Node>,
+    /// The staff relation model is sure that the staffs of this system belong together
+    certain: bool,
 }
 
 impl System {
     /// MultiStaff(staffs, []): homr keeps the staffs of a system sorted by their top (stable).
-    fn new(mut nodes: Vec<Node>) -> System {
+    fn new(nodes: Vec<Node>) -> System {
+        System::with_certain(nodes, false)
+    }
+    fn with_certain(mut nodes: Vec<Node>, certain: bool) -> System {
         nodes.sort_by(|a, b| {
             a.staff
                 .min_y
                 .partial_cmp(&b.staff.min_y)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        System { nodes }
+        System { nodes, certain }
     }
     /// _layout: is_grandstaff of each staff.
     fn layout(&self) -> Layout {
@@ -265,10 +270,10 @@ fn fit_neighbors(
     Ok(None)
 }
 
-/// _repair_systems: splits systems which repeat the layout and joins neighbor systems
-/// which together have it. Other systems are kept, as the layout can change on a page,
-/// e.g. a piano intro before the voice enters. Two single staffs become a grand staff
-/// only if they pair up, see possible_grandstaffs.
+/// _repair_systems: splits systems which repeat the layout, unless the staff relation model
+/// is sure about them, and joins neighbor systems which together have it. Other systems are
+/// kept, as the layout can change on a page, e.g. a piano intro before the voice enters. Two
+/// single staffs become a grand staff only if they pair up, see possible_grandstaffs.
 fn repair_systems_to(
     rows: &[System],
     layout: &[bool],
@@ -287,7 +292,7 @@ fn repair_systems_to(
         }
         let row = &rows[i].nodes;
         let repeats = row.len() / layout.len();
-        if repeats > 1 && rows[i].layout() == layout.repeat(repeats) {
+        if repeats > 1 && rows[i].layout() == layout.repeat(repeats) && !rows[i].certain {
             result.extend(row.chunks(layout.len()).map(|c| System::new(c.to_vec())));
             i += 1;
             continue;
@@ -473,7 +478,7 @@ fn convert_to_layout(
             grand: is_grandstaff,
         });
     }
-    Ok(Some(System::new(nodes)))
+    Ok(Some(System::with_certain(nodes, row.certain)))
 }
 
 /// _unify_grand_staffs: if every system has the same number of staffs, but in some
@@ -516,7 +521,7 @@ fn ensure_same_number_of_staffs(rows: Vec<System>, ids: &mut Ids) -> Result<Vec<
             repair_systems_to(&rows, layout, false, guess_lone_staffs, ids)?
         }
     };
-    if !is_uniform(&repaired) {
+    if !is_uniform(&repaired) && !rows.iter().any(|r| r.certain) {
         // Nothing grouped, or e.g. a crease connected staffs of different systems
         if let Some(regrouped) = regroup_by_pattern(&rows) {
             return Ok(regrouped);
@@ -535,7 +540,7 @@ pub fn repair_systems(multi: Vec<MultiStaff>) -> Result<Vec<MultiStaff>, String>
     let rows: Vec<System> = multi
         .into_iter()
         .map(|m| {
-            System::new(
+            System::with_certain(
                 m.staffs
                     .into_iter()
                     .zip(m.grand)
@@ -548,6 +553,7 @@ pub fn repair_systems(multi: Vec<MultiStaff>) -> Result<Vec<MultiStaff>, String>
                         }
                     })
                     .collect(),
+                m.certain,
             )
         })
         .collect();
@@ -555,6 +561,7 @@ pub fn repair_systems(multi: Vec<MultiStaff>) -> Result<Vec<MultiStaff>, String>
     Ok(ensure_same_number_of_staffs(rows, &mut ids)?
         .into_iter()
         .map(|r| MultiStaff {
+            certain: r.certain,
             grand: r.nodes.iter().map(|n| n.grand).collect(),
             staffs: r
                 .nodes
