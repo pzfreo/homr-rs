@@ -439,17 +439,19 @@ pub fn staff_region(staff: &Staff, regions: &Regions) -> [i64; 4] {
         top.max(regions.above(staff)),
         bottom.min(regions.below(staff)),
     );
-    let (y0, y1) = if py_int(y1) > py_int(y0) {
+    // homr fails where its region has no height or is so flat that the canvas it's
+    // scaled to has none (cv2.resize: "inv_scale_x > 0")
+    let (x0, x1) = (py_int(staff.min_x - 2.0 * u), py_int(staff.max_x + 2.0 * u));
+    let (h, w) = (py_int(y1) - py_int(y0), x1 - x0);
+    let (y0, y1) = if h > 0 && w > 0 && {
+        let d = canvas_size(h, w);
+        d.0 > 0 && d.1 > 0
+    } {
         (y0, y1)
     } else {
         (y0.min(staff.min_y), y1.max(staff.max_y))
     };
-    [
-        py_int(staff.min_x - 2.0 * u),
-        py_int(y0),
-        py_int(staff.max_x + 2.0 * u),
-        py_int(y1),
-    ]
+    [x0, py_int(y0), x1, py_int(y1)]
 }
 
 /// prepare_staff_image with the transformed staff and the mapping back to the page.

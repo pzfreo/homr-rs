@@ -2735,3 +2735,9 @@ height, the neighbours' limits stop at the staff's own lines. check_pages PAGES_
 system-tan: bench 227 identical, 6 both fail, and the 7 differ only in being read (homr
 fails them); Of a Rose 11/11; testdata 41 identical, 8 both fail. Restoring the old clamp
 everywhere instead changed 54 bench pages' regions where homr reads the page.
+
+Widened the same day: homr also fails where the region is so flat that its canvas has no
+height (one pixel on 10-schubert careless p07, where three tilted staffs overlap; cv2.resize
+"inv_scale_x > 0"); homr-rs then panicked on a NaN unit size. The fallback now covers exactly
+homr's failing case (canvas_size with a zero side). check_pages unchanged: bench 227
+identical, 6 both fail, the same 7 read where homr fails; Of a Rose 11/11; testdata 41 + 8.
