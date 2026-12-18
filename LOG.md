@@ -2725,3 +2725,13 @@ homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder by
   cv2.getBuildInformation()); homr-rs follows OpenCV's own code. On random images our
   resize differs from native cv2.resize in 21% of pixels. Not ported: carotene's source isn't
   here. check_pages feeds homr's staff images to the transformer as before.
+
+### The staff region where homr's has no height (after the merge)
+
+The page port removed homr-rs's clamp on a staff's region (a neighbour trims the margins,
+never the staff), so 7 careless bench photos failed the whole page as in homr ("staff has
+no area"; homr's resize asserts). Put back only for those: where homr's region has no
+height, the neighbours' limits stop at the staff's own lines. check_pages PAGES_ONLY with
+system-tan: bench 227 identical, 6 both fail, and the 7 differ only in being read (homr
+fails them); Of a Rose 11/11; testdata 41 identical, 8 both fail. Restoring the old clamp
+everywhere instead changed 54 bench pages' regions where homr reads the page.

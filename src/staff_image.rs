@@ -429,15 +429,26 @@ pub fn prepare_staff_image(staff: &Staff, image: &Gray, regions: &Regions) -> Re
 
 /// _calculate_region: the part of the page (x0, y0, x1, y1) a staff image is cut from. Only
 /// staffs which overlap this one horizontally limit it (homr 1.0), so a bigger staff beside it
-/// (two columns) no longer turns the crop upside down; a tilted staff above or below which
-/// reaches into this one still cuts it, as in homr.
+/// (two columns) no longer turns the crop upside down. Unlike homr, where a tilted neighbour
+/// reaches so far into this staff that the region has no height (homr's resize then fails the
+/// whole page: 7 careless bench photos), its limits trim only the margins, never the staff.
 pub fn staff_region(staff: &Staff, regions: &Regions) -> [i64; 4] {
     let u = unit_size(staff);
+    let (top, bottom) = (staff.min_y - 4.0 * u, staff.max_y + 4.0 * u);
+    let (y0, y1) = (
+        top.max(regions.above(staff)),
+        bottom.min(regions.below(staff)),
+    );
+    let (y0, y1) = if py_int(y1) > py_int(y0) {
+        (y0, y1)
+    } else {
+        (y0.min(staff.min_y), y1.max(staff.max_y))
+    };
     [
         py_int(staff.min_x - 2.0 * u),
-        py_int((staff.min_y - 4.0 * u).max(regions.above(staff))),
+        py_int(y0),
         py_int(staff.max_x + 2.0 * u),
-        py_int((staff.max_y + 4.0 * u).min(regions.below(staff))),
+        py_int(y1),
     ]
 }
 
