@@ -9,6 +9,7 @@ pub mod decoder;
 pub mod ellipse;
 pub mod encoder;
 pub mod geom;
+pub mod music_xml;
 pub mod musicxml;
 pub mod npmath;
 pub mod onnx;

@@ -1,8 +1,9 @@
 //! The MusicXML generator alone against homr's: for each case dir (made by
 //! tools/dump_gen_cases.py) the voices homr gave its generate_xml and the file it
-//! wrote. The Rust generator gets the same voices; the output must be identical.
+//! wrote. The Rust generator gets the same voices (and the time signatures a page
+//! inherits from the previous one, if any); the output must be identical.
 //!   check_gen <cases dir> [OUT_DIR]   (OUT_DIR: where to save the Rust output of differing cases)
-use homr_rs::musicxml::generate_xml;
+use homr_rs::musicxml::{generate_xml_inherited, TimeSignature, XmlOptions};
 use homr_rs::tokens::{remove_duplicated_symbols, Symbol};
 use homr_rs::triplets::restore_unmarked_triplets;
 use serde_json::Value;
@@ -79,6 +80,17 @@ fn main() {
             .map(|v| v.as_array().unwrap().iter().map(symbol).collect())
             .collect();
         let title = case["title"].as_str().unwrap_or("");
+        let inherited: Vec<Option<TimeSignature>> = case["inherited_times"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                t.as_array().map(|t| {
+                    let s = |v: &Value| v.as_str().unwrap().to_string();
+                    (s(&t[0]), s(&t[1]))
+                })
+            })
+            .collect();
         for (k, (name_, f)) in [
             (
                 "remove_duplicated_symbols",
@@ -100,7 +112,9 @@ fn main() {
             calls[k].1 += b;
         }
         let want = fs::read_to_string(d.join(format!("{name}.musicxml")));
-        let got = std::panic::catch_unwind(|| generate_xml(&voices, title));
+        let got = std::panic::catch_unwind(|| {
+            generate_xml_inherited(&voices, title, &inherited, XmlOptions::default())
+        });
         let Ok(want) = want else {
             // homr failed on this case (error.txt): the port must fail too
             let homr = fs::read_to_string(d.join("error.txt")).unwrap_or_default();

@@ -65,6 +65,10 @@ impl Symbol {
             return self.clone();
         }
         let rest = &tail[digits.len()..];
+        // The number of a multirest, e.g. rest_5m, is a count of measures
+        if rest == "m" {
+            return self.clone();
+        }
         let mut d: i64 = digits.parse().unwrap();
         if d % 3 == 0 {
             d = d / 3 * 2;
@@ -393,6 +397,66 @@ pub const OCTAVE_SHIFTS: [&str; 2] = ["octaveShift_8va", "octaveShift_8vb"];
 pub const OCTAVE_SHIFT_STOP: &str = "octaveShiftStop";
 /// All multirests; homr's digit reader reads the number of measures.
 pub const MULTIREST: &str = "rest_2m";
+
+/// Octaves between written and sounding pitch, e.g. -1 for clef_G2_8vb.
+pub fn octaves_of_clef(clef: &str) -> i64 {
+    if clef.ends_with("_8vb") {
+        -1
+    } else if clef.ends_with("_8va") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Octaves between written and sounding pitch, e.g. 1 for octaveShift_8va.
+pub fn octaves_of_shift(shift: &str) -> i64 {
+    match shift {
+        "octaveShift_8va" => 1,
+        "octaveShift_8vb" => -1,
+        _ => 0,
+    }
+}
+
+/// Moves a pitch like C4 by whole octaves.
+pub fn transpose_octaves(pitch: &str, octaves: i64) -> String {
+    let chars: Vec<char> = pitch.chars().collect();
+    if octaves == 0 || chars.len() != 2 || !chars[1].is_ascii_digit() {
+        return pitch.to_string();
+    }
+    format!(
+        "{}{}",
+        chars[0],
+        chars[1].to_digit(10).unwrap() as i64 + octaves
+    )
+}
+
+/// Splits the value of the slur branch, e.g. into ("slurStart", "beamStop").
+pub fn split_slur_and_beam(value: &str) -> (String, String) {
+    if value == NONOTE || value == EMPTY {
+        return (value.to_string(), EMPTY.to_string());
+    }
+    let parts: Vec<&str> = value.split('_').collect();
+    let beams: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|p| BEAMS.contains(p))
+        .collect();
+    let slurs: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|p| !BEAMS.contains(p))
+        .collect();
+    let slurs = slurs.join("_");
+    (
+        if slurs.is_empty() {
+            EMPTY.into()
+        } else {
+            slurs
+        },
+        beams.first().unwrap_or(&EMPTY).to_string(),
+    )
+}
 
 /// build_rhythm(): the rhythm tokens in order (index = token number).
 pub fn rhythm_vocab() -> Vec<String> {
