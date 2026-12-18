@@ -54,3 +54,6 @@ encoder-threads = []
 encoder-chunk-bench = ["encoder-threads"]
 # Follow OpenCV 5.0 where it differs from 4.11 (minAreaRect conventions).
 opencv5 = []
+# np.tan as the system's tan instead of the libm crate's (to check against native homr: the
+# two differ in the last bit; off, every platform gives the same result).
+system-tan = []

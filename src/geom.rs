@@ -18,14 +18,34 @@ pub struct RBox {
     pub frag: usize,
 }
 
-/// OpenCV's RotatedRect::points, in float32 as OpenCV does it.
+/// np.tan. The libm crate's by default, the same on every platform (WebAssembly included);
+/// numpy calls the system's, which differs from it in the last bit for about a quarter of
+/// staff-line angles (macOS), and moves staffs by about 1e-13 px. With the `system-tan`
+/// feature (a check against native homr) this calls the system's too.
+pub fn tan(x: f64) -> f64 {
+    if cfg!(feature = "system-tan") {
+        x.tan()
+    } else {
+        libm::tan(x)
+    }
+}
+
+/// OpenCV's RotatedRect::points, in float32 as OpenCV does it. Native OpenCV (clang,
+/// arm64) fuses each `x + a * b` of an expression into one multiply-add, so this does
+/// too: `cx - a * h - b * w` is fma(-b, w, fma(-a, h, cx)).
 pub fn box_points_f32(cx: f64, cy: f64, w: f64, h: f64, angle: f64) -> [[f32; 2]; 4] {
     let (cx, cy, w, h) = (cx as f32, cy as f32, w as f32, h as f32);
     let a_rad = (angle as f32) as f64 * PI / 180.0;
     let b = (libm::cos(a_rad) as f32) * 0.5f32;
     let a = (libm::sin(a_rad) as f32) * 0.5f32;
-    let p0 = [cx - a * h - b * w, cy + b * h - a * w];
-    let p1 = [cx + a * h - b * w, cy - b * h - a * w];
+    let p0 = [
+        (-b).mul_add(w, (-a).mul_add(h, cx)),
+        (-a).mul_add(w, b.mul_add(h, cy)),
+    ];
+    let p1 = [
+        (-b).mul_add(w, a.mul_add(h, cx)),
+        (-a).mul_add(w, (-b).mul_add(h, cy)),
+    ];
     let p2 = [2.0 * cx - p0[0], 2.0 * cy - p0[1]];
     let p3 = [2.0 * cx - p1[0], 2.0 * cy - p1[1]];
     [p0, p1, p2, p3]
@@ -77,7 +97,7 @@ impl RBox {
     }
     /// get_center_extrapolated
     pub fn center_at(&self, x: f64) -> f64 {
-        (x - self.cx) * libm::tan(self.angle / 180.0 * PI) + self.cy
+        (x - self.cx) * tan(self.angle / 180.0 * PI) + self.cy
     }
     fn can_touch(&self, o: &RBox) -> bool {
         let d = ((self.cx - o.cx).powi(2) + (self.cy - o.cy).powi(2)).sqrt();
@@ -101,8 +121,8 @@ impl RBox {
         {
             return false;
         }
-        let la = libm::tan(l.angle * PI / 180.0);
-        let ra = libm::tan(r.angle * PI / 180.0);
+        let la = tan(l.angle * PI / 180.0);
+        let ra = tan(r.angle * PI / 180.0);
         let ly = (center_x - l.cx) * la + l.cy;
         let ry = (center_x - r.cx) * ra + r.cy;
         (ly - ry).abs() <= tol
@@ -257,10 +277,13 @@ fn box_v4(hull: &[[f32; 2]]) -> (f32, f32, f32, f32, f32) {
         let out = rotating_calipers(hull);
         cx = out[0][0] + (out[1][0] + out[2][0]) * 0.5f32;
         cy = out[0][1] + (out[1][1] + out[2][1]) * 0.5f32;
-        w = ((out[1][0] as f64) * out[1][0] as f64 + (out[1][1] as f64) * out[1][1] as f64).sqrt()
-            as f32;
-        h = ((out[2][0] as f64) * out[2][0] as f64 + (out[2][1] as f64) * out[2][1] as f64).sqrt()
-            as f32;
+        // (double)x * x + (double)y * y, fused as native OpenCV does
+        let length = |v: [f32; 2]| {
+            let (x, y) = (v[0] as f64, v[1] as f64);
+            x.mul_add(x, y * y).sqrt() as f32
+        };
+        w = length(out[1]);
+        h = length(out[2]);
         angle = libm::atan2(out[1][1] as f64, out[1][0] as f64) as f32;
     } else if n == 2 {
         cx = (hull[0][0] + hull[1][0]) * 0.5f32;
@@ -323,6 +346,9 @@ fn box_v5(hull: &[[f32; 2]]) -> (f32, f32, f32, f32, f32) {
     (cx, cy, w, h, (angle_d * 180.0 / PI) as f32)
 }
 
+/// OpenCV's rotatingCalipers (CALIPERS_MINAREARECT), with the multiply-adds fused where
+/// native OpenCV's compiler fuses them: `x * a + y * b` is fma(x, a, y * b), `x * a - y * b`
+/// is fma(x, a, -(y * b)).
 fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
     let n = points.len();
     let mut minarea = f32::MAX;
@@ -358,7 +384,7 @@ fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
     let (mut base_a, mut base_b); // orientation 1 (counter-clockwise hull) only sets the first base
     let mut seq = [bottom, right, top, left];
     let mut buf = (0usize, 0f32, 0f32, 0f32, 0f32, 0usize); // left, a, width, b, height, bottom
-    let right_of = |v1: [f32; 2], v2: [f32; 2]| v1[1] * v2[0] + (-v1[0]) * v2[1] < 0.0;
+    let right_of = |v1: [f32; 2], v2: [f32; 2]| v1[1].mul_add(v2[0], (-v1[0]) * v2[1]) < 0.0;
     for _ in 0..n {
         let rot = [
             vect[seq[0]],
@@ -384,10 +410,10 @@ fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
         seq[main] = if seq[main] + 1 == n { 0 } else { seq[main] + 1 };
         let dx = points[seq[1]][0] - points[seq[3]][0];
         let dy = points[seq[1]][1] - points[seq[3]][1];
-        let width = dx * base_a + dy * base_b;
+        let width = dx.mul_add(base_a, dy * base_b);
         let dx = points[seq[2]][0] - points[seq[0]][0];
         let dy = points[seq[2]][1] - points[seq[0]][1];
-        let height = -dx * base_b + dy * base_a;
+        let height = (-dx).mul_add(base_b, dy * base_a);
         let area = width * height;
         if area <= minarea {
             minarea = area;
@@ -396,11 +422,11 @@ fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
     }
     let (li, a1, width, b1, height, bi) = buf;
     let (a2, b2) = (-b1, a1);
-    let c1 = a1 * points[li][0] + points[li][1] * b1;
-    let c2 = a2 * points[bi][0] + points[bi][1] * b2;
-    let idet = 1.0f32 / (a1 * b2 - a2 * b1);
-    let px = (c1 * b2 - c2 * b1) * idet;
-    let py = (a1 * c2 - a2 * c1) * idet;
+    let c1 = a1.mul_add(points[li][0], points[li][1] * b1);
+    let c2 = a2.mul_add(points[bi][0], points[bi][1] * b2);
+    let idet = 1.0f32 / a1.mul_add(b2, -(a2 * b1));
+    let px = c1.mul_add(b2, -(c2 * b1)) * idet;
+    let py = a1.mul_add(c2, -(a2 * c1)) * idet;
     [
         [px, py],
         [a1 * width, b1 * width],
