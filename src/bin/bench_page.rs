@@ -1,8 +1,10 @@
 //! A page from masks to MusicXML (page analysis, staff images, replayed
 //! transformer output, MusicXML), `reps` times, for instruction counts by
 //! difference. Builds for WASI: cargo build --release --bin bench_page --target wasm32-wasip1
-//!   REPLAY_DIR=<decoder.json directory> bench_page <reps> <page dir>:<decoder dir> ...
+//!   REPLAY_DIR=<decoder.json directory> STAFF_PIECES=<staff_pieces.onnx>
+//!   STAFF_RELATIONS=<staff_relations.onnx> bench_page <reps> <page dir>:<decoder dir> ...
 use homr_rs::page::{analyse_page, PageMasks};
+use homr_rs::relations::RelationModels;
 use homr_rs::score::{page_xml, PageMapping};
 use homr_rs::tokens::Symbol;
 use homr_rs::warp::Gray;
@@ -12,6 +14,9 @@ use std::fs;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let reps: usize = args[1].parse().unwrap();
+    let model = |var: &str| fs::read(std::env::var(var).expect(var)).unwrap();
+    let models =
+        RelationModels::from_onnx(&model("STAFF_PIECES"), &model("STAFF_RELATIONS")).unwrap();
     let mut ok = 0;
     for pair in &args[2..] {
         let (pd, dd) = pair.split_once(':').unwrap();
@@ -37,9 +42,11 @@ fn main() {
             rd("clefs_keys"),
             rd("stem_rests"),
         );
+        let pre = rd("preprocessed");
         let masks = PageMasks {
             h: sh[0],
             w: sh[1],
+            preprocessed: &pre,
             notehead: &nh,
             symbols: &sy,
             staff: &st,
@@ -107,7 +114,8 @@ fn main() {
                 calls.pop().ok_or_else(|| "ran out".to_string())
             };
             last = Some(
-                analyse_page(&masks).and_then(|m| page_xml(&m, &image, &mapping, &mut predict)),
+                analyse_page(&masks, &models)
+                    .and_then(|m| page_xml(&m, &image, &mapping, &mut predict)),
             );
         }
         if let Some(Ok(xml)) = last {

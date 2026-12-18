@@ -1,14 +1,18 @@
-//! homr's page analysis (main.detect_staffs_in_image) from segmentation masks
-//! to MultiStaffs.
+//! homr's page analysis (main.detect_single_staffs and group_staffs, homr 1.0) from the
+//! segmentation masks to MultiStaffs.
 
-use crate::braces::{multi_staffs, MultiStaff};
+use crate::braces::MultiStaff;
 use crate::geom::{RBox, NO_FRAGMENT};
-use crate::staff::{detect_staff, Fragments};
+use crate::relations::{group_staffs_steps, Grouping, PageLayers, RelationModels};
+use crate::staff::{detect_staff, Fragments, Staff};
 use crate::symbols::{page_symbols, Masks};
 
 pub struct PageMasks<'a> {
     pub h: usize,
     pub w: usize,
+    /// the contrast-adjusted page (predictions.preprocessed), which the staff relation
+    /// models see besides the masks
+    pub preprocessed: &'a [u8],
     pub notehead: &'a [u8],
     pub symbols: &'a [u8],
     pub staff: &'a [u8],
@@ -16,7 +20,10 @@ pub struct PageMasks<'a> {
     pub stem_rests: &'a [u8],
 }
 
-pub fn analyse_page(m: &PageMasks) -> Result<Vec<MultiStaff>, String> {
+/// detect_single_staffs: the staffs of the page, top to bottom, before they are grouped.
+/// (The bar lines and notes homr adds to them don't change them: they only matter to its
+/// number recognition, which isn't ported.)
+pub fn single_staffs(m: &PageMasks) -> Result<Vec<Staff>, String> {
     let s = page_symbols(&Masks {
         h: m.h,
         w: m.w,
@@ -53,5 +60,31 @@ pub fn analyse_page(m: &PageMasks) -> Result<Vec<MultiStaff>, String> {
     if staffs.is_empty() {
         return Err("No staffs found".into());
     }
-    multi_staffs(&staffs, m.symbols, m.staff, m.h, m.w)
+    Ok(staffs)
+}
+
+/// The page analysis step by step: the single staffs and how the staff relation models
+/// group them.
+pub fn analyse_page_steps(
+    m: &PageMasks,
+    models: &RelationModels,
+) -> Result<(Vec<Staff>, Grouping), String> {
+    let staffs = single_staffs(m)?;
+    let layers = PageLayers {
+        h: m.h,
+        w: m.w,
+        preprocessed: m.preprocessed,
+        staff: m.staff,
+        symbols: m.symbols,
+        stems_rest: m.stem_rests,
+        clefs_keys: m.clefs_keys,
+    };
+    let grouping = group_staffs_steps(&layers, staffs.clone(), models)?;
+    Ok((staffs, grouping))
+}
+
+/// detect_staffs_in_image: the staffs of the page grouped into systems (before
+/// repair_systems).
+pub fn analyse_page(m: &PageMasks, models: &RelationModels) -> Result<Vec<MultiStaff>, String> {
+    Ok(analyse_page_steps(m, models)?.1.systems)
 }

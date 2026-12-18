@@ -101,7 +101,7 @@ fn assign_parts(rows: &[MultiStaff]) -> Option<Vec<Vec<usize>>> {
 /// _leading_signs: the clefs, keys or time signatures (by prefix) before the first note or
 /// rest, with the chord tokens which join them.
 pub fn leading_signs(symbols: &[Symbol], prefixes: &[&str]) -> Vec<Symbol> {
-    let has_prefix = |s: &Symbol| prefixes.iter().any(|p| s.rhythm.starts_with(p));
+    let is = |s: &Symbol| prefixes.iter().any(|p| s.rhythm.starts_with(p));
     let mut result: Vec<Symbol> = Vec::new();
     for symbol in symbols {
         let r = &symbol.rhythm;
@@ -112,11 +112,9 @@ pub fn leading_signs(symbols: &[Symbol], prefixes: &[&str]) -> Vec<Symbol> {
         {
             break;
         }
-        if has_prefix(symbol) {
+        if is(symbol) {
             if let Some(last) = result.last() {
-                if has_prefix(last)
-                    && (last.rhythm.starts_with("clef") || symbol.rhythm.starts_with("clef"))
-                {
+                if is(last) && (last.rhythm.starts_with("clef") || r.starts_with("clef")) {
                     result.push(Symbol::new("chord"));
                 }
             }
@@ -133,14 +131,14 @@ pub fn leading_signs(symbols: &[Symbol], prefixes: &[&str]) -> Vec<Symbol> {
 pub fn measure_rests_like(
     symbols: &[Symbol],
     is_grandstaff: bool,
-    clefs: Option<&[Symbol]>,
+    clefs: &[Symbol],
 ) -> Vec<Symbol> {
     let positions: &[&str] = if is_grandstaff {
         &["upper", "lower"]
     } else {
         &["upper"]
     };
-    let mut result: Vec<Symbol> = clefs.map(|c| c.to_vec()).unwrap_or_default();
+    let mut result: Vec<Symbol> = clefs.to_vec();
     result.extend(
         leading_signs(symbols, &["keySignature", "timeSignature"])
             .into_iter()
@@ -202,6 +200,7 @@ pub fn parse_staffs_with(
                         r.staffs.iter().zip(&r.grand).map(|(s, &g)| MultiStaff {
                             staffs: vec![s.clone()],
                             grand: vec![g],
+                            certain: false,
                         })
                     })
                     .collect();
@@ -222,12 +221,7 @@ pub fn parse_staffs_with(
         .find(|r| r.staffs.len() == number_of_voices)
         .map(|r| r.grand.clone())
         .ok_or("StopIteration")?;
-    let regions = Regions {
-        centers: staffs
-            .iter()
-            .flat_map(|r| r.staffs.iter().map(|s| (s.min_y, s.max_y)))
-            .collect(),
-    };
+    let regions = Regions::new(staffs.iter().flat_map(|r| r.staffs.iter()));
     let mut i = 0;
     let mut results: std::collections::HashMap<(usize, usize), Vec<Symbol>> =
         std::collections::HashMap::new();
@@ -252,16 +246,17 @@ pub fn parse_staffs_with(
                 results.get(&(staff_index, voice)).cloned()
             } else {
                 // a part this system hides: a measure rest for each measure of the first
-                // staff of the system which was read, after the clefs of the first staff
-                // of the part which was read (in the order of the systems)
+                // staff of the system which was read, after the clefs this part has where
+                // it is shown first (the lowest system index)
                 slots
                     .iter()
                     .find_map(|v| results.get(&(staff_index, *v)))
                     .map(|shown| {
-                        let clefs = (0..staffs.len())
-                            .find_map(|s| results.get(&(s, voice)))
-                            .map(|read| leading_signs(read, &["clef"]));
-                        measure_rests_like(shown, voice_is_grandstaff, clefs.as_deref())
+                        let clefs = (0..parts.len())
+                            .find_map(|k| results.get(&(k, voice)))
+                            .map(|r| leading_signs(r, &["clef"]))
+                            .unwrap_or_default();
+                        measure_rests_like(shown, voice_is_grandstaff, &clefs)
                     })
             };
             let Some(symbols) = symbols else { continue };
@@ -286,9 +281,6 @@ pub fn page_xml(
     let voices = parse_staffs_with(multi, &mut |_, staff, grand, regions| {
         let prepared = prepare_staff(staff, image, regions)?;
         let mut result: Vec<Symbol> = predict(&prepared.canvas)?;
-        // homr 1.0.0 then reads the numbers of time signatures and multirests with its digit
-        // model (read_numbers); without that model, as here, it leaves the symbols as they
-        // are, and the generator handles both forms (timeSignature/4, timeSignature3/4).
         if !grand {
             result.retain(|s| !is_lower(&s.position));
         }

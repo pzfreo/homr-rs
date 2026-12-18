@@ -18,6 +18,8 @@ pub mod polygon;
 pub mod preprocess;
 pub mod raster;
 pub mod rational;
+pub mod relations;
+pub mod relnet;
 pub mod score;
 pub mod segnet;
 pub mod sintable;

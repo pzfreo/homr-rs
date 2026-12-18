@@ -365,6 +365,193 @@ pub fn bounding_rect_f(pts: &[[f32; 2]]) -> (i64, i64, i64, i64) {
     (x0, y0, x1 - x0 + 1, y1 - y0 + 1)
 }
 
+/// computeResizeAreaTab: (destination index, source index, weight) of every source pixel
+/// which a destination pixel covers.
+fn resize_area_tab(ssize: usize, dsize: usize, scale: f64) -> Vec<(usize, usize, f32)> {
+    let mut tab = Vec::new();
+    let ssize_f = ssize as f64;
+    for dx in 0..dsize {
+        let fsx1 = dx as f64 * scale;
+        let fsx2 = fsx1 + scale;
+        let cell_width = scale.min(ssize_f - fsx1);
+        let mut sx1 = fsx1.ceil() as i64;
+        let mut sx2 = fsx2.floor() as i64;
+        sx2 = sx2.min(ssize as i64 - 1);
+        sx1 = sx1.min(sx2);
+        if sx1 as f64 - fsx1 > 1e-3 {
+            tab.push((
+                dx,
+                (sx1 - 1) as usize,
+                ((sx1 as f64 - fsx1) / cell_width) as f32,
+            ));
+        }
+        for sx in sx1..sx2 {
+            tab.push((dx, sx as usize, (1.0 / cell_width) as f32));
+        }
+        if fsx2 - sx2 as f64 > 1e-3 {
+            tab.push((
+                dx,
+                sx2 as usize,
+                ((fsx2 - sx2 as f64).min(1.0).min(cell_width) / cell_width) as f32,
+            ));
+        }
+    }
+    tab
+}
+
+/// cv2.resize(img, (dw, dh), interpolation=cv2.INTER_AREA) for uint8, single channel, to a
+/// smaller size (or the same). An exact 2x reduction rounds half up (native OpenCV's vector
+/// path), other whole factors average in float32 and round half to even, others weigh the
+/// covered parts of the source pixels in float32: along a row with fused multiply-adds, the
+/// rows added up with a multiply and an add (OpenCV's vectors; native arm64 OpenCV, checked
+/// against cv2 on the pages' layers).
+pub fn resize_area(src: &Gray, dw: usize, dh: usize) -> Gray {
+    assert!(
+        dw <= src.w && dh <= src.h && dw > 0 && dh > 0,
+        "resize_area shrinks"
+    );
+    if dw == src.w && dh == src.h {
+        return src.clone();
+    }
+    let scale_x = 1.0 / (dw as f64 / src.w as f64);
+    let scale_y = 1.0 / (dh as f64 / src.h as f64);
+    let (ix, iy) = (scale_x.round_ties_even(), scale_y.round_ties_even());
+    let mut dst = Gray::new(dw, dh, 0);
+    if (scale_x - ix).abs() < f64::EPSILON && (scale_y - iy).abs() < f64::EPSILON {
+        // resizeAreaFast: whole blocks of ix x iy pixels
+        let (ix, iy) = (ix as usize, iy as usize);
+        let area_scale = 1.0f32 / (ix * iy) as f32;
+        for dy in 0..dh {
+            for dx in 0..dw {
+                let (mut sum, mut count) = (0u32, 0u32);
+                for sy in dy * iy..(dy * iy + iy).min(src.h) {
+                    for sx in dx * ix..(dx * ix + ix).min(src.w) {
+                        sum += src.at(sx, sy) as u32;
+                        count += 1;
+                    }
+                }
+                let full = count as usize == ix * iy;
+                dst.data[dy * dw + dx] = if ix == 2 && iy == 2 && full {
+                    ((sum + 2) >> 2) as u8
+                } else if full {
+                    (sum as f32 * area_scale)
+                        .round_ties_even()
+                        .clamp(0.0, 255.0) as u8
+                } else if count > 0 {
+                    (sum as f32 / count as f32)
+                        .round_ties_even()
+                        .clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+            }
+        }
+        return dst;
+    }
+    let xtab = resize_area_tab(src.w, dw, scale_x);
+    let ytab = resize_area_tab(src.h, dh, scale_y);
+    let store = |sum: &[f32], row: &mut [u8]| {
+        for (d, s) in row.iter_mut().zip(sum) {
+            *d = s.round_ties_even().clamp(0.0, 255.0) as u8;
+        }
+    };
+    let mut sum = vec![0f32; dw];
+    let mut buf = vec![0f32; dw];
+    let mut prev_dy = ytab[0].0;
+    for &(dy, sy, beta) in &ytab {
+        let row = &src.data[sy * src.w..(sy + 1) * src.w];
+        buf.iter_mut().for_each(|b| *b = 0.0);
+        for &(dx, sx, alpha) in &xtab {
+            buf[dx] = (row[sx] as f32).mul_add(alpha, buf[dx]);
+        }
+        if dy != prev_dy {
+            store(&sum, &mut dst.data[prev_dy * dw..(prev_dy + 1) * dw]);
+            for (s, b) in sum.iter_mut().zip(&buf) {
+                *s = b * beta;
+            }
+            prev_dy = dy;
+        } else {
+            // OpenCV adds beta * buf with vectors of 4 (multiply, then add), the last
+            // columns one by one (fused by the compiler)
+            let vectors = dw / 4 * 4;
+            for (s, b) in sum[..vectors].iter_mut().zip(&buf) {
+                *s += b * beta;
+            }
+            for (s, b) in sum[vectors..].iter_mut().zip(&buf[vectors..]) {
+                *s = b.mul_add(beta, *s);
+            }
+        }
+    }
+    store(&sum, &mut dst.data[prev_dy * dw..(prev_dy + 1) * dw]);
+    dst
+}
+
+/// A float32 image of one channel, row major.
+#[derive(Clone, Debug)]
+pub struct Plane {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<f32>,
+}
+
+/// cv2.remap(src, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+/// borderValue=0) for one float32 channel (a channel of a multi-channel image is remapped
+/// the same way). The maps are float32; OpenCV rounds each coordinate to 1/32 of a pixel and
+/// weighs the four neighbors with fused multiply-adds (native arm64), in its order.
+pub fn remap_linear(src: &Plane, map_x: &[f32], map_y: &[f32]) -> Vec<f32> {
+    const TAB: i32 = 32;
+    let (sw, sh) = (src.w as i32, src.h as i32);
+    let (w1, h1) = ((sw - 1).max(0) as u32, (sh - 1).max(0) as u32);
+    let px = |x: i32, y: i32| -> f32 {
+        if x >= 0 && y >= 0 && x < sw && y < sh {
+            src.data[y as usize * src.w + x as usize]
+        } else {
+            0.0
+        }
+    };
+    map_x
+        .iter()
+        .zip(map_y)
+        .map(|(&mx, &my)| {
+            // cvRound(map * INTER_TAB_SIZE), then the cell and the fraction (saturated to short)
+            let fx = (mx * TAB as f32).round_ties_even() as i32;
+            let fy = (my * TAB as f32).round_ties_even() as i32;
+            let sat = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32);
+            let (sx, sy) = (sat(fx >> 5), sat(fy >> 5));
+            let (ax, ay) = ((fx & (TAB - 1)) as f32, (fy & (TAB - 1)) as f32);
+            let (tx, ty) = (ax / TAB as f32, ay / TAB as f32);
+            let w = [
+                (1.0 - ty) * (1.0 - tx),
+                (1.0 - ty) * tx,
+                ty * (1.0 - tx),
+                ty * tx,
+            ];
+            let v = if (sx as u32) < w1 && (sy as u32) < h1 {
+                let i = sy as usize * src.w + sx as usize;
+                [
+                    src.data[i],
+                    src.data[i + 1],
+                    src.data[i + src.w],
+                    src.data[i + src.w + 1],
+                ]
+            } else if sx >= sw || sx + 1 < 0 || sy >= sh || sy + 1 < 0 {
+                return 0.0;
+            } else {
+                [
+                    px(sx, sy),
+                    px(sx + 1, sy),
+                    px(sx, sy + 1),
+                    px(sx + 1, sy + 1),
+                ]
+            };
+            // S0*w0 + S1*w1 + S2*w2 + S3*w3, contracted as clang does
+            let t = v[0].mul_add(w[0], v[1] * w[1]);
+            let t = v[2].mul_add(w[2], t);
+            v[3].mul_add(w[3], t)
+        })
+        .collect()
+}
+
 // ---------- Subdiv2D ----------
 
 const NEXT_AROUND_LEFT: i32 = 0x13;

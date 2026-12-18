@@ -39,7 +39,7 @@ A page goes through segmentation, the encoder, and the Rust decoder.
     preprocess::tile_origins / tile_input         // -> segnet input tiles
       [segnet] -> per-tile argmax class maps
     preprocess::merge_tiles, masks, postprocess   // -> masks (noise filtered, staff strengthened)
-    page::analyse_page(&masks)                    // -> staffs and systems (MultiStaffs)
+    page::analyse_page(&masks, &relation_models)  // -> staffs and systems (MultiStaffs)
     staff_image::prepare_staff(&staff, &gray, ..) // -> the transformer's canvas + mapping back
     staff_image::to_model_input(&canvas)          // -> encoder input
     encoder.encode(&image)?                     // -> context: 1280 * 512 f32 values
@@ -397,8 +397,23 @@ resizes differently):
 python -I tools/dump_segnet.py <homr dir> seg <page images...>     # image, segnet tiles, homr's masks
 python -I tools/run_corpus.py <homr dir> refs <page images...>     # homr's MusicXML or its error
 python -I tools/dump_canvases.py <homr dir> canv <page images...>  # homr's staff images
-cargo run --release --bin check_pages -- seg refs canv <encoder.onnx> <decoder.onnx> [page names...]
+cargo run --release --bin check_pages -- seg refs canv <encoder.onnx> <decoder.onnx> \
+  <staff_pieces.onnx> <staff_relations.onnx> [page names...]
+# the page side only (no transformer, no MusicXML), with homr's crops for the relation models:
+CROPS=1 python -I tools/dump_canvases.py <homr dir> canv <page images...>
+PAGES_ONLY=1 cargo run --release --features system-tan --bin check_pages -- seg - canv - - \
+  <staff_pieces.onnx> <staff_relations.onnx> [page names...]
+cargo run --release --bin check_relations -- <staff_pieces.onnx> <staff_relations.onnx> canv
 ```
+
+homr 1.0 groups staffs with two small CNNs (`homr/staff_relations/*.onnx`, read by
+`relnet.rs`): one joins pieces of a staff, the other says whether two staffs above each
+other are separate, in one system, or a grand staff. `check_pages` compares every step of
+it with what dump_canvases.py recorded of homr (single staffs, pairs, the models' inputs and
+probabilities, the systems, the systems after repair, each staff image's region of the
+page); `check_relations` runs the models on homr's own inputs. The `system-tan` feature
+makes np.tan the system's tan, as numpy's: the libm crate's (the default, the same on every
+platform) differs from it in the last bit and moves staffs by about 1e-13 px.
 
 `check_pages` redoes everything after segmentation in Rust (autocrop, CLAHE,
 tile merging, masks, staff detection, system repair, staff images, the
