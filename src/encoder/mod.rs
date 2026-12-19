@@ -11,6 +11,20 @@ mod simd;
 mod wasm;
 
 use crate::onnx::Graph;
+
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// Threads the encoder's matrix products use natively (default 1). Each value is
+/// computed the same way whatever the number: the threads share rows, not sums.
+pub fn set_threads(n: usize) {
+    THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+// (tests that set the thread count take turns: the count is shared, and tests run side by side)
+#[cfg(test)]
+pub(crate) static THREADS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn threads() -> usize {
+    THREADS.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub const IMAGE_VALUES: usize = 256 * 1280;
 pub const CONTEXT_VALUES: usize = 1280 * 512;
 
