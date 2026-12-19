@@ -2840,3 +2840,39 @@ A plain x86-64 build (no AVX2) took over 900 s for page 1. One thread is still 2
 behind onnxruntime: its products are faster (49-63 GFLOPS against 35-40), and segnet's
 narrow layers (16-32 output channels, 320 wide) stay near 17-25 GFLOPS. Not tried:
 AVX-512 (not on this machine), runtime detection for plain x86-64 builds.
+
+### Closing the 1-thread gap (x86), and attention on every target
+
+- Segnet: the kernel is now 16 output channels by 6 pixels (two 8-wide weight loads, each
+  pixel's input broadcast), so no load straddles a cache line (the 16-column version's
+  did: 51-62 GFLOPS against 57-75 aligned, measured alone). The padded input is laid out
+  phase, row, channel, column, copied a row at a time (126 -> 50 ms a tile) into a buffer
+  kept between layers, and rows are taken in groups (sums of up to 32 kB) so the narrow
+  layers don't reread their weights for every row; the kernel positions in even chunks of
+  at most 160. 621 -> 457 ms a tile (onnxruntime 291).
+- Encoder: the helpers are 8 wide on x86 (GELU, depthwise with a scalar tail, LayerNorm),
+  and the product blocked by K (256) and rows (120). Page 1's 10 staves 19.6 -> 16.1 s.
+- Decoder attention, every target with vectors (NEON, SIMD128 strict and relaxed, x86):
+  the K cache is channel-major, so the scores now take 8 channels at a time over many
+  positions (64 on NEON and x86), carrying the sums through memory as f32 and scaling at
+  the last group: the cache streams from 8 rows at once rather than 64. The weighted sums
+  take all heads in one pass over the V rows, a few positions at a time, rather than one
+  pass per head. Same chain per value, same order. x86 page 1: 9.4 -> 8.3 s (scores 1.67
+  -> 0.88, sums 1.55 -> 1.02). In Partsong's Android app (the user's phone, 6 threads, the
+  sample's PDF page): decoder 4545 -> 3292 ms over the threads, one read each.
+
+Checked: segnet's fingerprint on 108 tiles and the encoder's on 111 staffs unchanged, the
+decoder's steps unchanged on page 1, and all 11 pages' MusicXML byte-identical to the
+Mac's (1 and 4 threads). Tests: a convolution test against the fused chain (6 shapes),
+attention caches of 1-133 positions against the scalar order; `cargo test` on the Mac
+(32, with and without SME), x86 v3 (30) and the WebAssembly decoder tests strict and
+relaxed (7).
+
+| | homr 1.0.0 | homr-rs before | homr-rs now |
+|---|---|---|---|
+| 1 thread | 50.3 s | 62.5 s | 49.8 s (segnet 24.5, encoder + decoder 24.0) |
+| 4 threads | 27.4 s | 19.8 s | 15.6 s |
+
+The 1-thread figure was measured with all but the last tidy of the attention code (the
+x86 kernels themselves unchanged since); 4 threads with the final code. Left: the
+decoder's context projection (about 2.2 s of page 1, near vpmaddwd's limit).
