@@ -2798,3 +2798,81 @@ kernel's isn't the last); the new code's dead-code warnings off aarch64. Noted: 
 comes out as the default NaN on SME (ZA arithmetic), where NEON passes its payload on;
 on Linux SME is used only if the process's streaming vector length is 64 bytes, which
 isn't the kernel's usual default, so it is normally NEON there (untested: no SME Linux).
+
+## x86-64: AVX2 and FMA (x86-speed)
+
+On x86 everything was scalar: the vector code was Arm and WebAssembly only. Measured on
+a 4-vCPU Intel Broadwell droplet (AVX2 and FMA, no AVX-512, Ubuntu 24.04, no perf
+counters, so process CPU time), Of a Rose's 11 photos, homr 1.0.0 on onnxruntime 1.32.0
+against homr-rs.
+
+- `build.rs` sets cfg `x86_simd` when the target has avx2 and fma, i.e. a build with
+  `RUSTFLAGS="-C target-cpu=x86-64-v3"` (or native on any AVX2 machine from 2013 on).
+  A plain x86-64 build keeps the scalar loops; there is no runtime detection.
+- Encoder: the 4-wide helpers (`encoder/simd.rs`) on SSE with FMA, erf included, so the
+  depthwise and GELU kernels run as on NEON (LayerNorm is scalar on every target). The matrix product packs each
+  16-column strip of B and runs 6 rows x 16 columns in 8-wide registers (12 accumulators
+  of x86's 16), 4 K values a step, threads sharing tiles as on Arm. The NEON 4x16 tile in
+  4-wide registers spilled (8 GFLOPS); this one reaches 35-40 (onnxruntime 49-63).
+- Segnet: `run_x86` takes 6 output channels by 16 (or the row's last 8) columns through
+  the same table of offsets as SME, with the kernel positions in chunks of 128 so a
+  chunk's inputs and weights stay in L1 for every block of output channels (0.71 -> 0.62
+  s a tile). About 25-44 GFLOPS a layer.
+- Decoder: the attention scores and weighted sums 8 wide, several sums side by side; the
+  quantised products' integer dot products with vpmaddwd (exact: pair sums at most
+  2 x 255 x 128), and the context projection as 4x4 tiles. 17.3 -> 9.7 s on page 1's
+  10 staves.
+
+Each value is the same fused chain in the same order as on Arm (integer sums in any
+order), so the output is unchanged. Checked on x86: segnet's logits on 108 tiles
+(fingerprint 64a60448a5f9af46) and the encoder's contexts on 111 staffs (0507973ad10f70f7)
+are the Mac's; the MusicXML of all 11 pages is byte-identical to the Mac's at 1 and 4
+threads. `cargo test` passes on the Mac (31) and on x86 v3; clippy clean on both.
+
+Per page (11 pages, wall):
+
+| | homr 1.0.0 | homr-rs before (v3, no x86 kernels) | homr-rs |
+|---|---|---|---|
+| 1 thread | 50.3 s | 231 s (page 1) | 62.5 s (segnet 33.6, encoder + decoder 27.5) |
+| 4 threads | 27.4 s | | 19.8 s (segnet 9.5, encoder + decoder 9.1) |
+
+A plain x86-64 build (no AVX2) took over 900 s for page 1. One thread is still 24%
+behind onnxruntime: its products are faster (49-63 GFLOPS against 35-40), and segnet's
+narrow layers (16-32 output channels, 320 wide) stay near 17-25 GFLOPS. Not tried:
+AVX-512 (not on this machine), runtime detection for plain x86-64 builds.
+
+### Closing the 1-thread gap (x86), and attention on every target
+
+- Segnet: the kernel is now 16 output channels by 6 pixels (two 8-wide weight loads, each
+  pixel's input broadcast), so no load straddles a cache line (the 16-column version's
+  did: 51-62 GFLOPS against 57-75 aligned, measured alone). The padded input is laid out
+  phase, row, channel, column, copied a row at a time (126 -> 50 ms a tile) into a buffer
+  kept between layers, and rows are taken in groups (sums of up to 32 kB) so the narrow
+  layers don't reread their weights for every row; the kernel positions in even chunks of
+  at most 160. 621 -> 457 ms a tile (onnxruntime 291).
+- Encoder: the helpers are 8 wide on x86 (GELU, depthwise with a scalar tail),
+  and the product blocked by K (256) and rows (120). Page 1's 10 staves 19.6 -> 16.1 s.
+- Decoder attention, every target with vectors (NEON, SIMD128 strict and relaxed, x86):
+  the K cache is channel-major, so the scores now take 8 channels at a time over many
+  positions (64 on NEON and x86), carrying the sums through memory as f32 and scaling at
+  the last group: the cache streams from 8 rows at once rather than 64. The weighted sums
+  take all heads in one pass over the V rows, a few positions at a time, rather than one
+  pass per head. Same chain per value, same order. x86 page 1: 9.4 -> 8.3 s (scores 1.67
+  -> 0.88, sums 1.55 -> 1.02). In Partsong's Android app (the user's phone, 6 threads, the
+  sample's PDF page): decoder 4545 -> 3292 ms over the threads, one read each.
+
+Checked: segnet's fingerprint on 108 tiles and the encoder's on 111 staffs unchanged, the
+decoder's steps unchanged on page 1, and all 11 pages' MusicXML byte-identical to the
+Mac's (1 and 4 threads). Tests: a convolution test against the fused chain (6 shapes),
+attention caches of 1-133 positions against the scalar order; `cargo test` on the Mac
+(32, with and without SME), x86 v3 (30) and the WebAssembly decoder tests strict and
+relaxed (7).
+
+| | homr 1.0.0 | homr-rs before | homr-rs now |
+|---|---|---|---|
+| 1 thread | 50.3 s | 62.5 s | 49.8 s (segnet 24.5, encoder + decoder 24.0) |
+| 4 threads | 27.4 s | 19.8 s | 15.6 s |
+
+The 1-thread figure was measured with all but the last tidy of the attention code (the
+x86 kernels themselves unchanged since); 4 threads with the final code. Left: the
+decoder's context projection (about 2.2 s of page 1, near vpmaddwd's limit).

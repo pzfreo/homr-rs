@@ -149,57 +149,66 @@ impl Cache {
         self.len += rows;
     }
     fn attend(&self, q: &[f32], mut map: Option<&mut [f32]>) -> Vec<f32> {
+        let len = self.len;
         let mut out = vec![0.0; DIM];
-        let mut scores = vec![0.0; self.len];
-        for h in 0..HEADS {
+        // Every head's weights first, then (with vectors) one pass down the values for all
+        // heads, in order, rather than one pass per head through every row.
+        let mut scores = vec![0.0; HEADS * len];
+        for (h, scores) in scores.chunks_exact_mut(len.max(1)).take(HEADS).enumerate() {
             {
                 let _g = profile::enter(profile::Phase::Scores);
-                self.scores(q, h, &mut scores);
+                self.scores(q, h, scores);
             }
-            softmax(&mut scores);
+            softmax(scores);
             if let Some(map) = map.as_deref_mut() {
                 let _g = profile::enter(profile::Phase::Copy);
-                map[h * self.len..(h + 1) * self.len].copy_from_slice(&scores);
+                map[h * len..(h + 1) * len].copy_from_slice(scores);
             }
-            {
-                let _g = profile::enter(profile::Phase::WeightedV);
-                // SAFETY: the cache contains len complete rows, q/out have DIM
-                // elements, and h indexes a complete 64-channel head.
-                #[cfg(any(
-                    target_arch = "aarch64",
-                    all(target_arch = "wasm32", target_feature = "simd128")
-                ))]
-                unsafe {
-                    weighted_sum(&self.v, &scores, h, &mut out);
-                }
-                #[cfg(not(any(
-                    target_arch = "aarch64",
-                    all(target_arch = "wasm32", target_feature = "simd128")
-                )))]
-                for (p, &s) in scores.iter().enumerate() {
-                    for d in 0..HD {
-                        let j = h * HD + d;
-                        out[j] = activation::fma(s, self.v[p * DIM + j], out[j]);
-                    }
+        }
+        let _g = profile::enter(profile::Phase::WeightedV);
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
+        ))]
+        // SAFETY: the cache contains len complete rows, scores HEADS x len, out DIM.
+        unsafe {
+            weighted_all(&self.v, &scores, len, &mut out);
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
+        )))]
+        for h in 0..HEADS {
+            for (p, &s) in scores[h * len..(h + 1) * len].iter().enumerate() {
+                for d in 0..HD {
+                    let j = h * HD + d;
+                    out[j] = activation::fma(s, self.v[p * DIM + j], out[j]);
                 }
             }
         }
         out
     }
     fn scores(&self, q: &[f32], h: usize, out: &mut [f32]) {
+        #[cfg(not(x86_simd))]
         let bulk = self.len / 4 * 4;
+        #[cfg(x86_simd)]
+        let bulk = self.len / 8 * 8;
         // SAFETY: each transposed channel has capacity >= len elements and
         // the complete query/head dimensions are validated by the model loader.
         #[cfg(any(
             target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
         ))]
         unsafe {
             score_simd(q, &self.k, self.capacity, h, &mut out[..bulk]);
         }
         #[cfg(not(any(
             target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
         )))]
         let bulk = 0;
         for (p, s) in out.iter_mut().enumerate().skip(bulk) {
@@ -244,117 +253,343 @@ unsafe fn widen(
 ))]
 unsafe fn score_simd(q: &[f32], keys: &[CacheFloat], stride: usize, h: usize, out: &mut [f32]) {
     use core::arch::wasm32::*;
-    let queries: [v128; HD] =
-        std::array::from_fn(|d| f64x2_splat(*q.get_unchecked(h * HD + d) as f64));
-    for p in (0..out.len()).step_by(4) {
-        let mut lo = f64x2_splat(0.0);
-        let mut hi = f64x2_splat(0.0);
-        for (d, &query) in queries.iter().enumerate() {
-            let k = v128_load(keys.as_ptr().add((h * HD + d) * stride + p).cast());
-            let (k_lo, k_hi) = widen(k);
-            lo = round2(f64x2_add(f64x2_mul(k_lo, query), lo));
-            hi = round2(f64x2_add(f64x2_mul(k_hi, query), hi));
+    // 4 x B positions over 8 channels at a time (see the x86 version); between groups
+    // the sums wait in `out` as f32, which they are exactly (`round2`).
+    #[inline(always)]
+    unsafe fn sums<const B: usize>(
+        q: &[f32],
+        keys: &[CacheFloat],
+        stride: usize,
+        (h, d0): (usize, usize),
+        o: *mut f32,
+    ) {
+        let mut acc: [(v128, v128); B] = std::array::from_fn(|b| {
+            if d0 == 0 {
+                (f64x2_splat(0.0), f64x2_splat(0.0))
+            } else {
+                widen(v128_load(o.add(4 * b).cast()))
+            }
+        });
+        for d in d0..d0 + 8 {
+            let query = f64x2_splat(*q.get_unchecked(h * HD + d) as f64);
+            let k = keys.as_ptr().add((h * HD + d) * stride);
+            for (b, (lo, hi)) in acc.iter_mut().enumerate() {
+                let (k_lo, k_hi) = widen(v128_load(k.add(4 * b).cast()));
+                *lo = round2(f64x2_add(f64x2_mul(k_lo, query), *lo));
+                *hi = round2(f64x2_add(f64x2_mul(k_hi, query), *hi));
+            }
         }
-        let sum =
-            i32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo), f32x4_demote_f64x2_zero(hi));
-        v128_store(
-            out.as_mut_ptr().add(p).cast(),
-            f32x4_mul(sum, f32x4_splat(0.125)),
-        );
+        for (b, &(lo, hi)) in acc.iter().enumerate() {
+            let sum = i32x4_shuffle::<0, 1, 4, 5>(
+                f32x4_demote_f64x2_zero(lo),
+                f32x4_demote_f64x2_zero(hi),
+            );
+            let sum = if d0 + 8 == HD {
+                f32x4_mul(sum, f32x4_splat(0.125))
+            } else {
+                sum
+            };
+            v128_store(o.add(4 * b).cast(), sum);
+        }
+    }
+    for d0 in (0..HD).step_by(8) {
+        let mut p = 0;
+        while p + 16 <= out.len() {
+            sums::<4>(q, &keys[p..], stride, (h, d0), out.as_mut_ptr().add(p));
+            p += 16;
+        }
+        while p < out.len() {
+            sums::<1>(q, &keys[p..], stride, (h, d0), out.as_mut_ptr().add(p));
+            p += 4;
+        }
     }
 }
+/// 4 x B positions over 8 channels at a time, the sums carried in `out` between groups,
+/// so the channel-major keys stream from 8 rows at once rather than 64 (see the x86
+/// version). Each value is the same fused chain over the channels in order.
 #[cfg(target_arch = "aarch64")]
 unsafe fn score_simd(q: &[f32], keys: &[f32], stride: usize, h: usize, out: &mut [f32]) {
     use core::arch::aarch64::*;
-    for p in (0..out.len()).step_by(4) {
-        let mut sum = vdupq_n_f32(0.0);
-        for d in 0..HD {
-            sum = vfmaq_n_f32(
-                sum,
-                vld1q_f32(keys.as_ptr().add((h * HD + d) * stride + p)),
-                *q.get_unchecked(h * HD + d),
-            );
+    #[inline(always)]
+    unsafe fn sums<const B: usize>(
+        q: &[f32],
+        keys: &[f32],
+        stride: usize,
+        (h, d0): (usize, usize),
+        o: *mut f32,
+    ) {
+        let mut sum: [float32x4_t; B] = std::array::from_fn(|b| {
+            if d0 == 0 {
+                vdupq_n_f32(0.0)
+            } else {
+                vld1q_f32(o.add(4 * b))
+            }
+        });
+        for d in d0..d0 + 8 {
+            let query = *q.get_unchecked(h * HD + d);
+            let k = keys.as_ptr().add((h * HD + d) * stride);
+            for (b, sum) in sum.iter_mut().enumerate() {
+                *sum = vfmaq_n_f32(*sum, vld1q_f32(k.add(4 * b)), query);
+            }
         }
-        vst1q_f32(out.as_mut_ptr().add(p), vmulq_n_f32(sum, 0.125));
+        for (b, &sum) in sum.iter().enumerate() {
+            let sum = if d0 + 8 == HD {
+                vmulq_n_f32(sum, 0.125)
+            } else {
+                sum
+            };
+            vst1q_f32(o.add(4 * b), sum);
+        }
+    }
+    for d0 in (0..HD).step_by(8) {
+        let mut p = 0;
+        while p + 64 <= out.len() {
+            sums::<16>(q, &keys[p..], stride, (h, d0), out.as_mut_ptr().add(p));
+            p += 64;
+        }
+        while p < out.len() {
+            sums::<1>(q, &keys[p..], stride, (h, d0), out.as_mut_ptr().add(p));
+            p += 4;
+        }
     }
 }
+/// `weighted_all` on NEON: 8 positions at a time, each head's 64 sums in registers.
+#[cfg(target_arch = "aarch64")]
+unsafe fn weighted_all(values: &[f32], scores: &[f32], len: usize, out: &mut [f32]) {
+    use core::arch::aarch64::*;
+    for p0 in (0..len).step_by(8) {
+        let end = len.min(p0 + 8);
+        for h in 0..HEADS {
+            let o = out.as_mut_ptr().add(h * HD);
+            let mut acc: [float32x4_t; HD / 4] = std::array::from_fn(|d| {
+                if p0 == 0 {
+                    vdupq_n_f32(0.0)
+                } else {
+                    vld1q_f32(o.add(4 * d))
+                }
+            });
+            for p in p0..end {
+                let s = *scores.get_unchecked(h * len + p);
+                let v = values.as_ptr().add(p * DIM + h * HD);
+                for (d, acc) in acc.iter_mut().enumerate() {
+                    *acc = vfmaq_n_f32(*acc, vld1q_f32(v.add(4 * d)), s);
+                }
+            }
+            for (d, &acc) in acc.iter().enumerate() {
+                vst1q_f32(o.add(4 * d), acc);
+            }
+        }
+    }
+}
+/// `weighted_all` on strict SIMD128: 8 positions at a time, 8 channels of a head at a
+/// time (as f64x2 pairs, each rounded to f32 as it goes), carried in `out` as f32.
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
     not(target_feature = "relaxed-simd")
 ))]
-unsafe fn weighted_sum(values: &[CacheFloat], scores: &[f32], h: usize, out: &mut [f32]) {
+unsafe fn weighted_all(values: &[CacheFloat], scores: &[f32], len: usize, out: &mut [f32]) {
     use core::arch::wasm32::*;
-    for d in (0..HD).step_by(8) {
-        let mut a = f64x2_splat(0.0);
-        let mut b = f64x2_splat(0.0);
-        let mut c = f64x2_splat(0.0);
-        let mut e = f64x2_splat(0.0);
-        for (p, &s) in scores.iter().enumerate() {
-            let scale = f64x2_splat(s as f64);
-            let v = values.as_ptr().add(p * DIM + h * HD + d);
-            let (v0, v1) = widen(v128_load(v.cast()));
-            let (v2, v3) = widen(v128_load(v.add(4).cast()));
-            a = round2(f64x2_add(f64x2_mul(v0, scale), a));
-            b = round2(f64x2_add(f64x2_mul(v1, scale), b));
-            c = round2(f64x2_add(f64x2_mul(v2, scale), c));
-            e = round2(f64x2_add(f64x2_mul(v3, scale), e));
+    for p0 in (0..len).step_by(8) {
+        let end = len.min(p0 + 8);
+        for h in 0..HEADS {
+            for d in (0..HD).step_by(8) {
+                let o = out.as_mut_ptr().add(h * HD + d);
+                let ((mut a, mut b), (mut c, mut e)) = if p0 == 0 {
+                    let z = f64x2_splat(0.0);
+                    ((z, z), (z, z))
+                } else {
+                    (
+                        widen(v128_load(o.cast())),
+                        widen(v128_load(o.add(4).cast())),
+                    )
+                };
+                for p in p0..end {
+                    let scale = f64x2_splat(*scores.get_unchecked(h * len + p) as f64);
+                    let v = values.as_ptr().add(p * DIM + h * HD + d);
+                    let (v0, v1) = widen(v128_load(v.cast()));
+                    let (v2, v3) = widen(v128_load(v.add(4).cast()));
+                    a = round2(f64x2_add(f64x2_mul(v0, scale), a));
+                    b = round2(f64x2_add(f64x2_mul(v1, scale), b));
+                    c = round2(f64x2_add(f64x2_mul(v2, scale), c));
+                    e = round2(f64x2_add(f64x2_mul(v3, scale), e));
+                }
+                let lo = i32x4_shuffle::<0, 1, 4, 5>(
+                    f32x4_demote_f64x2_zero(a),
+                    f32x4_demote_f64x2_zero(b),
+                );
+                let hi = i32x4_shuffle::<0, 1, 4, 5>(
+                    f32x4_demote_f64x2_zero(c),
+                    f32x4_demote_f64x2_zero(e),
+                );
+                v128_store(o.cast(), lo);
+                v128_store(o.add(4).cast(), hi);
+            }
         }
-        let lo =
-            i32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(a), f32x4_demote_f64x2_zero(b));
-        let hi =
-            i32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(c), f32x4_demote_f64x2_zero(e));
-        v128_store(out.as_mut_ptr().add(h * HD + d).cast(), lo);
-        v128_store(out.as_mut_ptr().add(h * HD + d + 4).cast(), hi);
-    }
-}
-#[cfg(target_arch = "aarch64")]
-unsafe fn weighted_sum(values: &[f32], scores: &[f32], h: usize, out: &mut [f32]) {
-    use core::arch::aarch64::*;
-    for d in (0..HD).step_by(8) {
-        let mut lo = vdupq_n_f32(0.0);
-        let mut hi = vdupq_n_f32(0.0);
-        for (p, &s) in scores.iter().enumerate() {
-            let v = values.as_ptr().add(p * DIM + h * HD + d);
-            lo = vfmaq_n_f32(lo, vld1q_f32(v), s);
-            hi = vfmaq_n_f32(hi, vld1q_f32(v.add(4)), s);
-        }
-        vst1q_f32(out.as_mut_ptr().add(h * HD + d), lo);
-        vst1q_f32(out.as_mut_ptr().add(h * HD + d + 4), hi);
     }
 }
 
+/// The aarch64 versions' sums on x86 (AVX2 and FMA), 8 lanes at a time: each value the
+/// same fused chain in the same order. The keys are channel-major, a row per channel: the
+/// scores take 8 channels (rows) at a time, over 64 positions, and carry their sums in
+/// `out` to the next 8, so the cache streams from 8 rows at once rather than 64 (the
+/// cross-attention cache is megabytes, read from memory each step).
+#[cfg(x86_simd)]
+unsafe fn score_simd(q: &[f32], keys: &[f32], stride: usize, h: usize, out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    unsafe fn sums<const B: usize>(
+        q: &[f32],
+        keys: &[f32],
+        stride: usize,
+        (h, d0): (usize, usize),
+        out: &mut [f32],
+        p: usize,
+    ) {
+        let o = out.as_mut_ptr().add(p);
+        let mut sum: [__m256; B] = std::array::from_fn(|b| {
+            if d0 == 0 {
+                _mm256_setzero_ps()
+            } else {
+                _mm256_loadu_ps(o.add(8 * b))
+            }
+        });
+        for d in d0..d0 + 8 {
+            let query = _mm256_set1_ps(*q.get_unchecked(h * HD + d));
+            let k = keys.as_ptr().add((h * HD + d) * stride + p);
+            for (b, sum) in sum.iter_mut().enumerate() {
+                *sum = _mm256_fmadd_ps(_mm256_loadu_ps(k.add(8 * b)), query, *sum);
+            }
+        }
+        let last = d0 + 8 == HD;
+        for (b, &sum) in sum.iter().enumerate() {
+            let sum = if last {
+                _mm256_mul_ps(sum, _mm256_set1_ps(0.125))
+            } else {
+                sum
+            };
+            _mm256_storeu_ps(o.add(8 * b), sum);
+        }
+    }
+    for d0 in (0..HD).step_by(8) {
+        let mut p = 0;
+        while p + 64 <= out.len() {
+            sums::<8>(q, keys, stride, (h, d0), out, p);
+            p += 64;
+        }
+        while p < out.len() {
+            sums::<1>(q, keys, stride, (h, d0), out, p);
+            p += 8;
+        }
+    }
+}
+/// The weighted sums of the values for every head at once (x86): 16 positions at a time,
+/// each head's sums carried in `out` from one block to the next, so the values
+/// (position-major, a row of all heads per position) are read once, in order. Each value
+/// is the same fused chain over the positions in order, from zero; so on every target.
+#[cfg(x86_simd)]
+unsafe fn weighted_all(values: &[f32], scores: &[f32], len: usize, out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    for p0 in (0..len).step_by(16) {
+        let end = len.min(p0 + 16);
+        for h in 0..HEADS {
+            let o = out.as_mut_ptr().add(h * HD);
+            let mut acc: [__m256; HD / 8] = std::array::from_fn(|d| {
+                if p0 == 0 {
+                    _mm256_setzero_ps()
+                } else {
+                    _mm256_loadu_ps(o.add(8 * d))
+                }
+            });
+            for p in p0..end {
+                let scale = _mm256_set1_ps(*scores.get_unchecked(h * len + p));
+                let v = values.as_ptr().add(p * DIM + h * HD);
+                for (d, acc) in acc.iter_mut().enumerate() {
+                    *acc = _mm256_fmadd_ps(_mm256_loadu_ps(v.add(8 * d)), scale, *acc);
+                }
+            }
+            for (d, &acc) in acc.iter().enumerate() {
+                _mm256_storeu_ps(o.add(8 * d), acc);
+            }
+        }
+    }
+}
 // This optional artifact requires a host whose relaxed multiply-add is fused.
 // The strict SIMD128 artifact remains the fallback for other engines.
 #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
 unsafe fn score_simd(q: &[f32], keys: &[CacheFloat], stride: usize, h: usize, out: &mut [f32]) {
     use core::arch::wasm32::*;
-    for p in (0..out.len()).step_by(4) {
-        let mut sum = f32x4_splat(0.0);
-        for d in 0..HD {
-            let v = v128_load(keys.as_ptr().add((h * HD + d) * stride + p).cast());
-            sum = f32x4_relaxed_madd(v, f32x4_splat(*q.get_unchecked(h * HD + d)), sum);
+    // 4 x B positions over 8 channels at a time (see the x86 version)
+    #[inline(always)]
+    unsafe fn sums<const B: usize>(
+        q: &[f32],
+        keys: &[CacheFloat],
+        stride: usize,
+        (h, d0): (usize, usize),
+        o: *mut f32,
+    ) {
+        let mut sum: [v128; B] = std::array::from_fn(|b| {
+            if d0 == 0 {
+                f32x4_splat(0.0)
+            } else {
+                v128_load(o.add(4 * b).cast())
+            }
+        });
+        for d in d0..d0 + 8 {
+            let query = f32x4_splat(*q.get_unchecked(h * HD + d));
+            let k = keys.as_ptr().add((h * HD + d) * stride);
+            for (b, sum) in sum.iter_mut().enumerate() {
+                *sum = f32x4_relaxed_madd(v128_load(k.add(4 * b).cast()), query, *sum);
+            }
         }
-        v128_store(
-            out.as_mut_ptr().add(p).cast(),
-            f32x4_mul(sum, f32x4_splat(0.125)),
-        );
+        for (b, &sum) in sum.iter().enumerate() {
+            let sum = if d0 + 8 == HD {
+                f32x4_mul(sum, f32x4_splat(0.125))
+            } else {
+                sum
+            };
+            v128_store(o.add(4 * b).cast(), sum);
+        }
+    }
+    for d0 in (0..HD).step_by(8) {
+        let mut p = 0;
+        while p + 32 <= out.len() {
+            sums::<8>(q, &keys[p..], stride, (h, d0), out.as_mut_ptr().add(p));
+            p += 32;
+        }
+        while p < out.len() {
+            sums::<1>(q, &keys[p..], stride, (h, d0), out.as_mut_ptr().add(p));
+            p += 4;
+        }
     }
 }
+/// `weighted_all` with fused relaxed SIMD: 8 positions at a time, 32 channels of a head.
 #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
-unsafe fn weighted_sum(values: &[CacheFloat], scores: &[f32], h: usize, out: &mut [f32]) {
+unsafe fn weighted_all(values: &[CacheFloat], scores: &[f32], len: usize, out: &mut [f32]) {
     use core::arch::wasm32::*;
-    for d in (0..HD).step_by(8) {
-        let mut lo = f32x4_splat(0.0);
-        let mut hi = f32x4_splat(0.0);
-        for (p, &s) in scores.iter().enumerate() {
-            let scale = f32x4_splat(s);
-            let v = values.as_ptr().add(p * DIM + h * HD + d);
-            lo = f32x4_relaxed_madd(v128_load(v.cast()), scale, lo);
-            hi = f32x4_relaxed_madd(v128_load(v.add(4).cast()), scale, hi);
+    for p0 in (0..len).step_by(8) {
+        let end = len.min(p0 + 8);
+        for h in 0..HEADS {
+            for d0 in (0..HD).step_by(32) {
+                let o = out.as_mut_ptr().add(h * HD + d0);
+                let mut acc: [v128; 8] = std::array::from_fn(|d| {
+                    if p0 == 0 {
+                        f32x4_splat(0.0)
+                    } else {
+                        v128_load(o.add(4 * d).cast())
+                    }
+                });
+                for p in p0..end {
+                    let scale = f32x4_splat(*scores.get_unchecked(h * len + p));
+                    let v = values.as_ptr().add(p * DIM + h * HD + d0);
+                    for (d, acc) in acc.iter_mut().enumerate() {
+                        *acc = f32x4_relaxed_madd(v128_load(v.add(4 * d).cast()), scale, *acc);
+                    }
+                }
+                for (d, &acc) in acc.iter().enumerate() {
+                    v128_store(o.add(4 * d).cast(), acc);
+                }
+            }
         }
-        v128_store(out.as_mut_ptr().add(h * HD + d).cast(), lo);
-        v128_store(out.as_mut_ptr().add(h * HD + d + 4).cast(), hi);
     }
 }
 #[cfg(target_arch = "wasm32")]
@@ -702,7 +937,7 @@ mod tests {
     use super::*;
     #[test]
     fn attention_tiles_and_tails_match_scalar_order() {
-        for n in [1, 3, 4, 5, 17] {
+        for n in [1, 3, 4, 5, 17, 70, 133] {
             let keys: Vec<f32> = (0..n * DIM)
                 .map(|i| ((i * 71 % 511) as f32 - 255.0) / 513.0)
                 .collect();

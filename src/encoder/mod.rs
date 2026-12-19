@@ -5,7 +5,7 @@ pub mod gpu;
 pub mod kernels;
 #[cfg(all(target_arch = "wasm32", feature = "encoder-threads"))]
 mod parallel;
-#[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "wasm32", target_arch = "aarch64", x86_simd))]
 mod simd;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -21,7 +21,7 @@ pub fn set_threads(n: usize) {
 // (tests that set the thread count take turns: the count is shared, and tests run side by side)
 #[cfg(test)]
 pub(crate) static THREADS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", x86_simd))]
 pub(crate) fn threads() -> usize {
     THREADS.load(std::sync::atomic::Ordering::Relaxed)
 }
