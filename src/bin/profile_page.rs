@@ -1,7 +1,8 @@
 //! Instructions per stage of page analysis for one page (masks from tools/dump_page.py).
-use homr_rs::braces::{brace_dot_image, multi_staffs};
+//!   STAFF_PIECES=<staff_pieces.onnx> STAFF_RELATIONS=<staff_relations.onnx> profile_page <page dir>
 use homr_rs::contours::find_contours;
 use homr_rs::geom::{RBox, NO_FRAGMENT};
+use homr_rs::relations::{group_staffs_steps, PageLayers, RelationModels};
 use homr_rs::staff::{detect_staff, Fragments};
 use homr_rs::symbols::{bounding_ellipses, page_symbols, rotated_boxes, Masks};
 use serde_json::Value;
@@ -97,10 +98,24 @@ fn main() {
     )
     .unwrap();
     lap("detect_staff");
-    let _ = brace_dot_image(&sy, &st, h, w);
-    lap("brace dot image");
-    let multi = multi_staffs(&staffs, &sy, &st, h, w).unwrap();
-    lap("multi_staffs (all)");
+    let model = |var: &str| fs::read(std::env::var(var).expect(var)).unwrap();
+    let models =
+        RelationModels::from_onnx(&model("STAFF_PIECES"), &model("STAFF_RELATIONS")).unwrap();
+    lap("relation models (load)");
+    let pre = rd("preprocessed");
+    let layers = PageLayers {
+        h,
+        w,
+        preprocessed: &pre,
+        staff: &st,
+        symbols: &sy,
+        stems_rest: &sr,
+        clefs_keys: &ck,
+    };
+    let multi = group_staffs_steps(&layers, staffs, &models)
+        .unwrap()
+        .systems;
+    lap("group_staffs (all)");
     let ps: Vec<usize> = page["preprocessed_shape"]
         .as_array()
         .unwrap()
@@ -112,12 +127,7 @@ fn main() {
         h: ps[0],
         data: rd("preprocessed"),
     };
-    let regions = homr_rs::staff_image::Regions {
-        centers: multi
-            .iter()
-            .flat_map(|m| m.staffs.iter().map(|s| (s.min_y, s.max_y)))
-            .collect(),
-    };
+    let regions = homr_rs::staff_image::Regions::new(multi.iter().flat_map(|m| m.staffs.iter()));
     for m in &multi {
         for s in &m.staffs {
             let _ = homr_rs::staff_image::prepare_staff(s, &image, &regions);

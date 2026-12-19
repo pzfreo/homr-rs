@@ -9,6 +9,8 @@ import types
 def load(homr_dir):
     for name, attrs in {
         "rapidocr": {"RapidOCR": type("RapidOCR", (), {})},
+        "rapidocr.utils": {},
+        "rapidocr.utils.output": {"RapidOCROutput": type("RapidOCROutput", (), {})},
         "pypdfium2": {},
         "requests": {"exceptions": types.SimpleNamespace(RequestException=Exception)},
     }.items():

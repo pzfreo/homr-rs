@@ -426,7 +426,7 @@ impl Decoder {
             != 16
             || g.nodes.iter().filter(|n| n.op == "MatMulInteger").count() != 70
         {
-            return Err("unsupported decoder graph (expected homr 509 quantized decoder)".into());
+            return Err("unsupported decoder graph (expected homr 617 quantized decoder)".into());
         }
         let embeddings = [
             Embedding::load(&g, "rhythm")?,
@@ -436,7 +436,22 @@ impl Decoder {
             Embedding::load(&g, "slur")?,
             Embedding::load(&g, "pos")?,
         ];
-        for (e, rows) in embeddings.iter().zip([278, 72, 7, 89, 5, MAX_STEPS]) {
+        let v = |f: fn() -> Vec<String>| f().len();
+        use crate::tokens::{
+            articulation_vocab, lift_vocab, pitch_vocab, position_vocab, rhythm_vocab, slur_vocab,
+        };
+        let (rhythm, pitch, lift, position, articulation, slur) = (
+            v(rhythm_vocab),
+            v(pitch_vocab),
+            v(lift_vocab),
+            v(position_vocab),
+            v(articulation_vocab),
+            v(slur_vocab),
+        );
+        for (e, rows) in embeddings
+            .iter()
+            .zip([rhythm, pitch, lift, articulation, slur, MAX_STEPS])
+        {
             if e.rows != rows {
                 return Err("unsupported embedding vocabulary".into());
             }
@@ -466,25 +481,14 @@ impl Decoder {
                 k: linear(s + 1, "to_k/MatMul", None)?,
                 v: linear(s + 1, "to_v/MatMul", None)?,
                 cross_out: linear(s + 1, "to_out/to_out.0/MatMul", None)?,
-                ff_in: linear(
-                    ff,
-                    "ff/ff.0/proj/MatMul",
-                    Some(&format!("model.attn_layers.layers.{ff}.1.ff.0.proj.bias")),
+                ff_in: Linear::by_bias(
+                    &g,
+                    &format!("model.attn_layers.layers.{ff}.1.ff.0.proj.bias"),
                 )?,
-                ff_out: linear(
-                    ff,
-                    "ff/ff.2/MatMul",
-                    Some(&format!("model.attn_layers.layers.{ff}.1.ff.2.bias")),
-                )?,
+                ff_out: Linear::by_bias(&g, &format!("model.attn_layers.layers.{ff}.1.ff.2.bias"))?,
             });
         }
-        let head = |name: &str| {
-            Linear::named(
-                &g,
-                &format!("/model/to_logits_{name}/MatMul"),
-                Some(&format!("model.to_logits_{name}.bias")),
-            )
-        };
+        let head = |name: &str| Linear::by_bias(&g, &format!("model.to_logits_{name}.bias"));
         let emb_gain = g.tensor("model.post_emb_norm.weight")?.floats()?;
         let emb_bias = g.tensor("model.post_emb_norm.bias")?.floats()?;
         if emb_gain.len() != DIM || emb_bias.len() != DIM {
@@ -521,7 +525,11 @@ impl Decoder {
                 }
             }
         }
-        for (head, n) in model.heads.iter().zip([278, 72, 7, 5, 89, 5]) {
+        for (head, n) in model
+            .heads
+            .iter()
+            .zip([rhythm, pitch, lift, position, articulation, slur])
+        {
             if head.shape() != (DIM, n) {
                 return Err("unsupported output head dimensions".into());
             }

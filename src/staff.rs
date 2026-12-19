@@ -1,6 +1,7 @@
 //! homr/staff_detection.py: detect_staff and everything it calls, with
 //! Partsong's speed patches (omr/runner.py: _find_staff_anchors_fast).
 
+use crate::braces::{median, unit_size};
 use crate::geom::{min_area_rect, RBox, NO_FRAGMENT};
 use crate::npmath::*;
 
@@ -857,12 +858,41 @@ fn share_in_column(left: f64, right: f64, column: (f64, f64)) -> f64 {
     }
 }
 
-/// Removes staffs of a partly visible neighbor page, e.g. in a photo of a book:
-/// much shorter than the staffs of the page and mostly beside them.
+/// _left_page: the staffs of the left page, if the photo shows two pages side by side: two
+/// columns of at least two staffs each, with an empty gutter between them and of similar width.
+fn left_page(staffs: Vec<Staff>) -> Vec<Staff> {
+    const MIN_STAFFS_PER_PAGE: usize = 2;
+    let unit = median(staffs.iter().map(unit_size).collect());
+    let mut splits: Vec<f64> = staffs.iter().map(|s| s.max_x).collect();
+    splits.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    splits.dedup();
+    for split in splits {
+        let (left, right): (Vec<&Staff>, Vec<&Staff>) =
+            staffs.iter().partition(|s| s.max_x <= split);
+        if left.len() < MIN_STAFFS_PER_PAGE || right.len() < MIN_STAFFS_PER_PAGE {
+            continue;
+        }
+        let right_start = right.iter().map(|s| s.min_x).fold(f64::INFINITY, f64::min);
+        if right_start - split < 2.0 * unit {
+            continue;
+        }
+        let left_width = median(left.iter().map(|s| s.max_x - s.min_x).collect());
+        let right_width = median(right.iter().map(|s| s.max_x - s.min_x).collect());
+        if left_width >= right_width / 2.0 {
+            return staffs.into_iter().filter(|s| s.max_x <= split).collect();
+        }
+    }
+    staffs
+}
+
+/// Removes staffs of a neighbor page, e.g. in a photo of a book. If two pages are fully
+/// visible, only the left one is kept. Staffs of a partly visible page are much shorter
+/// than the staffs of the page and mostly beside them.
 fn filter_neighbor_page(staffs: Vec<Staff>) -> Vec<Staff> {
     if staffs.is_empty() {
         return staffs;
     }
+    let staffs = left_page(staffs);
     let extents: Vec<(f64, f64)> = staffs.iter().map(|s| (s.min_x, s.max_x)).collect();
     let column = main_column(&extents);
     let min_width = (column.1 - column.0) / 2.0;
@@ -902,7 +932,11 @@ fn find_staffs_without_clef(
             (start, (w as i64).min(start + slice_width))
         })
         .collect();
-    let boxes = find_five_line_groups(image, h, w, &zones, unit)?;
+    // only where no staff is yet (homr 1.0)
+    let boxes: Vec<RBox> = find_five_line_groups(image, h, w, &zones, unit)?
+        .into_iter()
+        .filter(|b| !raw.iter().any(|s| b.is_overlapping(&s.rect)))
+        .collect();
     let all: Vec<usize> = (0..f.boxes.len()).collect();
     let found = filter_unusual_anchors(find_staff_anchors(&all, &boxes, true, f));
     let candidates = remove_duplicate_staffs(find_raw_staffs(&found, f));

@@ -41,25 +41,26 @@ fn fma(a: f32, b: f32, c: f32) -> f32 {
 
 /// A convolution with its weights laid out for the kernel: [output block of 4][input channel]
 /// [ky][kx][4 output channels], the last block padded with zeros.
-struct Conv {
+pub(crate) struct Conv {
     ic: usize,
-    oc: usize,
+    pub(crate) oc: usize,
     k: usize,
     stride: usize,
     pad: usize,
     ih: usize,
     iw: usize,
-    oh: usize,
-    ow: usize,
+    pub(crate) oh: usize,
+    pub(crate) ow: usize,
     weights: Vec<f32>,
     bias: Vec<f32>,
-    relu: bool,
+    /// ReLU applied as the result is stored
+    pub(crate) relu: bool,
 }
 
 impl Conv {
     /// `weights` is [oc][ic][k][k] as in ONNX.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         weights: &[f32],
         bias: &[f32],
         ic: usize,
@@ -98,7 +99,7 @@ impl Conv {
         }
     }
 
-    fn run(&self, input: &[f32], out: &mut [f32]) {
+    pub(crate) fn run(&self, input: &[f32], out: &mut [f32]) {
         let (s, k, p) = (self.stride, self.k, self.pad);
         let ow_round = self.ow.div_ceil(LANES) * LANES;
         // The zero-padded input, split by column phase so that a strided convolution reads

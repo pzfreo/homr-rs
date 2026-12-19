@@ -19,9 +19,41 @@ struct Norm {
     bias: Vec<f32>,
     epsilon: f32,
 }
+/// The node of type `op` whose weight (second input) is the tensor `weight`.
+fn uses<'a>(g: &'a Graph, op: &str, weight: &str) -> Result<&'a crate::onnx::Node, String> {
+    g.nodes
+        .iter()
+        .find(|n| n.op == op && n.inputs.get(1).is_some_and(|w| w == weight))
+        .ok_or_else(|| format!("encoder {op} missing: {weight}"))
+}
+/// A block's layer scale: the constant of the first Mul after the Gemm adding `fc2_bias`.
+fn layer_scale(g: &Graph, fc2_bias: &str) -> Result<Vec<f32>, String> {
+    let mut node = g
+        .nodes
+        .iter()
+        .find(|n| n.op == "Gemm" && n.inputs.get(2).is_some_and(|b| b == fc2_bias))
+        .ok_or("encoder fc2 missing")?;
+    for _ in 0..4 {
+        let out = node.outputs.first().ok_or("encoder node output")?;
+        node = g
+            .nodes
+            .iter()
+            .find(|n| n.inputs.iter().any(|i| i == out))
+            .ok_or("encoder layer scale missing")?;
+        if node.op == "Mul" {
+            let k = node
+                .inputs
+                .iter()
+                .find(|i| g.tensors.contains_key(*i))
+                .ok_or("layer scale constant")?;
+            return g.tensor(k)?.floats();
+        }
+    }
+    Err("encoder layer scale missing".into())
+}
 impl Norm {
-    fn load(g: &Graph, name: &str, c: usize) -> Result<Self, String> {
-        let n = g.node(name)?;
+    fn load(g: &Graph, weight: &str, c: usize) -> Result<Self, String> {
+        let n = uses(g, "LayerNormalization", weight)?;
         let scale = g.tensor(&n.inputs[1])?.floats()?;
         let bias = g.tensor(&n.inputs[2])?.floats()?;
         if scale.len() != c || bias.len() != c {
@@ -44,19 +76,25 @@ struct Linear {
     n: usize,
 }
 impl Linear {
-    fn load(g: &Graph, prefix: &str, k: usize, n: usize) -> Result<Self, String> {
-        let node = g.node(&format!("{prefix}/MatMul"))?;
+    /// The Gemm (x * weights + bias, nothing transposed or scaled) that adds `bias`.
+    fn load(g: &Graph, bias: &str, k: usize, n: usize) -> Result<Self, String> {
+        let node = g
+            .nodes
+            .iter()
+            .find(|x| x.op == "Gemm" && x.inputs.get(2).is_some_and(|b| b == bias))
+            .ok_or_else(|| format!("encoder matrix missing: {bias}"))?;
+        if node.ints.get("transA").is_some_and(|v| *v != [0])
+            || node.ints.get("transB").is_some_and(|v| *v != [0])
+            || node.floats.get("alpha").is_some_and(|v| *v != 1.0)
+            || node.floats.get("beta").is_some_and(|v| *v != 1.0)
+        {
+            return Err("encoder matrix attributes".into());
+        }
         let t = g.tensor(&node.inputs[1])?;
         if t.dims != [k, n] {
             return Err("encoder matrix shape".into());
         }
-        let add = g.node(&format!("{prefix}/Add"))?;
-        let name = add
-            .inputs
-            .iter()
-            .find(|s| g.tensors.contains_key(*s))
-            .ok_or("matrix bias missing")?;
-        let bias = g.tensor(name)?.floats()?;
+        let bias = g.tensor(bias)?.floats()?;
         if bias.len() != n {
             return Err("encoder matrix bias".into());
         }
@@ -91,7 +129,7 @@ impl Conv {
     #[allow(clippy::too_many_arguments)]
     fn load(
         g: &Graph,
-        name: &str,
+        weight: &str,
         c: usize,
         n: usize,
         k: usize,
@@ -99,7 +137,7 @@ impl Conv {
         pad: usize,
         depthwise: bool,
     ) -> Result<Self, String> {
-        let node = g.node(name)?;
+        let node = uses(g, "Conv", weight)?;
         let t = g.tensor(&node.inputs[1])?;
         if t.dims != [n, if depthwise { 1 } else { c }, k, k]
             || node.ints.get("strides") != Some(&vec![stride as i64; 2])
@@ -172,14 +210,14 @@ impl Encoder {
         }
         for (op, count) in [
             ("Conv", 18),
-            ("MatMul", 31),
+            ("Gemm", 31),
             ("LayerNormalization", 18),
             ("Erf", 15),
             ("Transpose", 37),
-            ("Add", 62),
+            ("Add", 31),
             ("Div", 15),
             ("Mul", 45),
-            ("Reshape", 1),
+            ("Reshape", 33),
         ] {
             if inventory.remove(op) != Some(count) {
                 return Err(format!("unsupported encoder graph: {op}"));
@@ -188,8 +226,8 @@ impl Encoder {
         if !inventory.is_empty() {
             return Err("unsupported encoder operators".into());
         }
-        let stem = Conv::load(&g, "/stem/stem.0/Conv", 1, 96, 4, 4, 0, false)?;
-        let norm = Norm::load(&g, "/stem/stem.1/LayerNormalization", 96)?;
+        let stem = Conv::load(&g, "model.stem.0.weight", 1, 96, 4, 4, 0, false)?;
+        let norm = Norm::load(&g, "model.stem.1.weight", 96)?;
         let mut stages = Vec::new();
         for (stage, (c, depth)) in [(96, 3), (192, 3), (384, 9)].into_iter().enumerate() {
             let down = if stage == 0 {
@@ -198,12 +236,12 @@ impl Encoder {
                 Some((
                     Norm::load(
                         &g,
-                        &format!("/stages.{stage}/downsample/downsample.0/LayerNormalization"),
+                        &format!("model.stages.{stage}.downsample.0.weight"),
                         c / 2,
                     )?,
                     Conv::load(
                         &g,
-                        &format!("/stages.{stage}/downsample/downsample.1/Conv"),
+                        &format!("model.stages.{stage}.downsample.1.weight"),
                         c / 2,
                         c,
                         2,
@@ -216,24 +254,34 @@ impl Encoder {
             let mut blocks = Vec::new();
             for b in 0..depth {
                 let name = format!("/stages.{stage}/blocks/blocks.{b}");
-                let mul = g.node(&format!("{name}/Mul"))?;
-                let gamma = g.tensor(&mul.inputs[1])?.floats()?;
+                let w = format!("model.stages.{stage}.blocks.{b}");
+                let gamma = layer_scale(&g, &format!("{w}.mlp.fc2.bias"))?;
                 if gamma.len() != c {
                     return Err("encoder layer scale shape".into());
                 }
                 blocks.push(Block {
-                    dw: Conv::load(&g, &format!("{name}/conv_dw/Conv"), c, c, 7, 1, 3, true)?,
-                    norm: Norm::load(&g, &format!("{name}/norm/LayerNormalization"), c)?,
-                    fc1: Linear::load(&g, &format!("{name}/mlp/fc1"), c, c * 4)?,
-                    fc2: Linear::load(&g, &format!("{name}/mlp/fc2"), c * 4, c)?,
+                    dw: Conv::load(&g, &format!("{w}.conv_dw.weight"), c, c, 7, 1, 3, true)?,
+                    norm: Norm::load(&g, &format!("{w}.norm.weight"), c)?,
+                    fc1: Linear::load(&g, &format!("{w}.mlp.fc1.bias"), c, c * 4)?,
+                    fc2: Linear::load(&g, &format!("{w}.mlp.fc2.bias"), c * 4, c)?,
                     gamma,
                     name,
                 });
             }
             stages.push(Stage { down, blocks });
         }
-        let projection = Linear::load(&g, "/proj", 384, 512)?;
-        let position = g.tensor("/Concat_output_0")?.floats()?;
+        let projection = Linear::load(&g, "proj.bias", 384, 512)?;
+        // The positional encoding: the one constant of the context's size.
+        let position = g
+            .tensors
+            .keys()
+            .map(|k| g.tensor(k))
+            .find(|t| {
+                t.as_ref()
+                    .is_ok_and(|t| t.dims.iter().product::<usize>() == CONTEXT_VALUES)
+            })
+            .ok_or("encoder positional encoding missing")??
+            .floats()?;
         if position.len() != CONTEXT_VALUES {
             return Err("encoder positional shape".into());
         }

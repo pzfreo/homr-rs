@@ -2580,3 +2580,164 @@ tools/record_decoder.py, tools/record_models.py and the two tools below.
 - End to end with Rust segmentation (`SEGNET=<model> check_pages`, nothing from homr but the
   staff images the transformer reads): on the 148 corpus pages 92 mask pixels of about 1.1
   billion differ in total, on 49 pages, and every page gives homr's MusicXML (or both fail).
+
+## Following homr: 33dd138 -> 1.0.0 (a48efea, 617 model), in progress
+Upstream homr released 1.0.0 on 9 Dec 2026, 147 commits past 33dd138. Reference: plain
+homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder bytes).
+- **617 model, vocabulary**: only appended to. Rhythm 278 -> 285 (octave clefs
+  clef_G2_8vb/8va and clef_F4_8vb/8va, octaveShift_8va/8vb, octaveShiftStop), articulation
+  89 -> 96 (seven combinations), slur 5 -> 17 (beamStart/beamContinue/beamStop, alone and
+  with each slur). tokens.rs equals vocabulary.py, all six tables (dump_vocab).
+- **617 decoder**: same graph, but the export names the feed-forward and output matrices
+  Gemm_N, so they are found by their biases (which keep their layer names). check_decoder
+  against native homr 1.0.0 recordings (tools/record_decoder.py): 12 test pages (clean, good
+  and careless phone photos), 132 staffs, 6,394 steps, 0 differ.
+- **617 encoder**: same network, new export: MatMul+Add became Gemm (+Reshape), every node
+  renamed, so layers are found by their weights' names. onnxruntime does not fuse its GELU
+  (as it did 509's), so it runs x * ((erf(x / sqrt 2) + 1) * 0.5) step by step; the Rust
+  kernels and the WebGPU shader now do the same. Rust encoder vs native on 12 staffs of an
+  Elgar photo: every value bit-identical (before the GELU change: max 5.7e-6 off). Adding
+  the bias first (as for the convolutions) made it worse; it is added last.
+- 509 no longer loads (vocabulary sizes are checked against tokens.rs).
+
+### MusicXML generator (homr/music_xml, music_xml_generator.py at 1.0.0), checked
+- Ported as homr structures it: `src/music_xml/` (model, tokens, builder, passes,
+  accidentals, tuplets, mapping, writer); `musicxml.rs` keeps the ElementTree and the entry
+  points. The builder lays a part's token groups out into measures (octave clefs and
+  octave shifts give sounding pitches, shifts stop at the end of a staff; multirests are
+  written as that many measures; time signatures with or without a numerator; a page can
+  continue the previous page's time signatures), then homr's passes: voices rebalanced per
+  staff, ties from slurs (each held notehead of a tied chord), printed accidentals from the
+  sounding pitches, stems where a staff has two voices, beams from the 617 model's primary
+  beam states (per model position, across barlines and staves, hooks and secondary beams
+  from the durations), tuplets per voice, and a short pickup's measure rests. The writer
+  writes voice by voice with backups and forwards. homr's reader.py (MusicXML -> model) is
+  only used by its training and isn't ported; neither are large_page/metronome/tempo.
+- tokens.rs: octaves_of_clef, octaves_of_shift, transpose_octaves, split_slur_and_beam;
+  remove_tuplet leaves a multirest (rest_5m) alone. parse_staffs: a hidden staff's measure
+  rests start with the part's clefs (`leading_signs`) and the shown staff's key and time.
+- homr 1.0.0 reads time signature numerators and multirest counts with a digit model
+  (number_recognition.read_numbers). The reference runs without it, as required, so homr
+  leaves the symbols as they are (timeSignature/4, rest_2m); the generator's paths for read
+  numbers (timeSignature3/4, rest_7m) and inherited time signatures are covered by the fuzz.
+- **Real pages** (tools/dump_gen_cases.py, native homr 1.0.0, OpenCV 4.11.0.86, Pillow
+  12.3, onnxruntime 1.31.0): of the 240 bench pages, homr reads 227 (13 fail in page
+  analysis: 7 "inv_scale_x > 0" in cv2.resize, 4 "No staffs found", 2 "No noteheads or
+  clefs found"). generate_xml **227/227 byte-identical**, remove_duplicated_symbols and
+  restore_unmarked_triplets 797/797 the same symbols. Beams on 205 pages, octave clefs on
+  73, octave shifts on 7, tuplets on 101, ties on 148. `CHAIN=1` makes the pages of each
+  score continue the previous page's time signatures (last_time_signatures, as run_homr
+  does): **191/191 byte-identical** (32 of them changed by the inheritance), and the Rust
+  `last_time_signatures` of each previous page's file equals homr's, 191/191.
+- **The 12 recorded pages** (tools/record_decoder.py's recordings in h617/rec were made with
+  OpenCV 5.1.0, Pillow 13.0.0, onnxruntime 1.32.0): captured again in that environment, the
+  file homr writes equals the recording's native.musicxml on all 12, and the Rust generator
+  gives it byte-identically, **12/12** (in the pinned environment page analysis differs, as
+  noted above for Pillow 13, so those files differ from the recordings in image positions
+  and, on 3 pages, in symbols).
+- **Fuzz** (tools/fuzz_gen.py, seed 1: beams alone and with slurs, wrong beam states, beams
+  crossing staves, grace beams, octave clefs and shifts, rest_2m..rest_10m, the seven new
+  articulation combinations, numerators, 25% with inherited time signatures, short pickups
+  against an empty first measure, tied chords, two voices on one altered note, a quarter on
+  voices without the clean-up): **600/600 byte-identical** (one is a KeyError in homr and the
+  Rust, a grace note_12G), clean-up functions 790/790; TRIPLETS=1 (seed 2) 200/200.
+- The check catches deliberate breaks of 10 rules (cross-staff beams, the beam's voice on a
+  tie, shifted pitches, inherited time, one sign for unison voices, the last newline,
+  tied chords, the multirest count, the pickup rest's minimum, the barline's forward): 15 to
+  457 of the 600 fuzz cases differ for each, 0 to 92 of the real ones.
+- parse_staffs (`PARSE=1 tools/synth_systems.py` against homr 1.0.0, 3,000 pages, the stand-in
+  transformer now varies the signs at a staff's start): `check_parse` 5,976/5,976 runs
+  identical, 469 with hidden staffs' measure rests. Taking the clefs from the last staff
+  instead of the first, no clefs, or no time signature make 267 to 411 differ; the chord
+  token rule cannot differ (with clefs only, the sign before is always a clef).
+- API: `generate_xml(voices, title)` and `generate_xml_with(voices, title, XmlOptions)` are
+  unchanged; new `generate_xml_inherited(voices, title, &[Option<TimeSignature>], opts)` and
+  `last_time_signatures(xml)`. `score::measure_rests_like` takes the hidden staff's clefs
+  (`&[Symbol]`); new `score::leading_signs`. The 33dd138 generator's private
+  functions are gone.
+### Page analysis (homr 1.0.0's staff_relations.py, staff detection, regions, hidden staffs), checked
+- **Staffs into systems by two CNNs** (`relations.rs`, a port of staff_relations.py, and
+  main.group_staffs): brace_dot_detection.py is gone upstream. staff_pieces_h1 joins staffs
+  which are pieces of one staff (crop 5x40x192 of the page and the masks, plus 5 features),
+  staff_relations_pdmx2 says whether two staffs above each other are separate, in one system
+  or a grand staff (crop 5x96x96). Systems are what the pairs which aren't separate join
+  (union-find), grand staffs the most likely pairs; a system is `certain` when no pair in it
+  has more than 10% for separate. `braces::MultiStaff` has `certain` now, and system_repair
+  follows it (no splitting of a sure system, no regrouping by pattern if any is sure). The old
+  brace rule (`braces::multi_staffs`) stays, unused here, as Partsong's own grouping calls it.
+- **relnet.rs** runs the two models (3x3 convolutions with ReLU, max pooling, a 1x1
+  convolution, Gemm), with segnet's convolution, from the ONNX files. Against onnxruntime on
+  homr's own crops (check_relations, every pair of every page below): 3,327 relation pairs and
+  14 piece pairs, the largest probability difference 6.6e-7, 5,137 of 10,009 probabilities
+  bit-identical, no decision differs.
+- Native arithmetic the crops need (each checked against cv2/numpy): np.interp is
+  fma(slope, x - xp[j], fp[j]), and numpy's search keeps its guess from one x to the next,
+  which decides where a joined staff's points are out of order in x (one Apple Tree crop);
+  cv2.remap of float32 rounds coordinates to 1/32 and sums the four neighbours as
+  fma(v3,w3, fma(v2,w2, fma(v0,w0, v1*w1))); cv2.resize INTER_AREA of uint8 is in
+  carotene (an exact 2x rounds half up) or OpenCV's generic code, whose row sum is fused and
+  whose sum of rows is not (vector multiply, then add).
+- **Staff detection**: filter_neighbor_page first keeps the left page of two side by side
+  (`_left_page`); staffs without a clef are only looked for where no staff is yet. **Staff
+  regions**: only staffs which overlap a staff horizontally limit its region. homr-rs's own
+  guard (a neighbour's limit never cut into the staff itself) is gone: homr cuts a tilted
+  staff where the next one reaches into it, so the region is homr's again, and a region with
+  no height fails the page, as homr's resize does. **Hidden staffs**: their measure rests
+  start with the clefs the part has where it shows and the shown staff's key and time
+  signature (`_leading_signs`). homr's new bar line symbols on staffs only feed number
+  recognition (not ported; homr skips it without numbers_v1).
+- **Native OpenCV fuses multiply-adds in minAreaRect** (rotatingCalipers) and boxPoints
+  (clang contracts `a*b + c` on arm64). Staff-line fragments were one float32 step off on
+  most photos, which moved staffs by up to 5e-4 px and, on a few bench pages, changed a
+  staff's number of grid points or the bar lines found. geom.rs now fuses where clang does; check_symbols then agrees.
+  Every platform gives the same (WebAssembly calls a software fma there).
+- **np.tan** is the system's; the libm crate's differs in the last bit for about a quarter
+  of the angles, which moves staffs by up to 9e-13 px. Kept (the same on every platform);
+  the `system-tan` feature uses the system's to check exactly.
+- **check_pages, PAGES_ONLY=1** (tools/dump_canvases.py with CROPS=1 records every step of
+  homr: single staffs, piece pairs with features, probabilities and the joined staffs,
+  vertical pairs and probabilities, the models' inputs, systems with grand staffs and
+  certain, after repair_systems, and each staff image's region), against native homr 1.0.0,
+  with `--features system-tan`:
+
+  | pages | identical | both fail | different | staffs read |
+  |---|---|---|---|---|
+  | bench (240; a teaser image went missing) | 227 | 13 | 0 | 2,429 |
+  | Of a Rose photos p01-p11 | 11 | 0 | 0 | 111 |
+  | Partsong testdata (49) | 41 | 8 | 0 | 364 |
+
+  Identical: the same staffs (every grid point), the same model inputs (0 of 154 million
+  values differ), the same decisions, the same systems, repaired systems and regions. Both
+  fail: "No staffs found", "No noteheads or clefs found", or (7 careless photos) a staff
+  region of no height, which homr's resize rejects. These pages have 3,627 single staffs,
+  14 piece pairs (5 pages join pieces), 3,327 vertical pairs, 738 systems (674 certain),
+  655 grand staffs. Without the feature the same pages pass with staffs up to 9e-13 px
+  apart (counted as close).
+- Synthetic checks against homr 1.0.0: repair_systems with random `certain` flags
+  (synth_systems.py, 3,000 cases, 891 with a certain system): 3,000 the same;
+  parse_staffs (PARSE=1, 5,982 readings, 504 with measure rests for hidden staffs): the same;
+  staff detection on drawn masks (synth_staff_cases.py, 399 pages): the same, and breaking
+  the left-page rule or the no-staff-yet filter makes 2 and 4 pages differ.
+- **Staff images still differ** from native homr's in 1.8% of pixels, almost all by 1-2
+  grey levels (up to 3; one image of a careless Holst photo by 220 where a black contour at
+  the edge is removed in one and not the other). Cause: native arm64 OpenCV resizes uint8
+  with INTER_LINEAR through its carotene HAL (`Custom HAL: YES (carotene)` in
+  cv2.getBuildInformation()); homr-rs follows OpenCV's own code. On random images our
+  resize differs from native cv2.resize in 21% of pixels. Not ported: carotene's source isn't
+  here. check_pages feeds homr's staff images to the transformer as before.
+
+### The staff region where homr's has no height (after the merge)
+
+The page port removed homr-rs's clamp on a staff's region (a neighbour trims the margins,
+never the staff), so 7 careless bench photos failed the whole page as in homr ("staff has
+no area"; homr's resize asserts). Put back only for those: where homr's region has no
+height, the neighbours' limits stop at the staff's own lines. check_pages PAGES_ONLY with
+system-tan: bench 227 identical, 6 both fail, and the 7 differ only in being read (homr
+fails them); Of a Rose 11/11; testdata 41 identical, 8 both fail. Restoring the old clamp
+everywhere instead changed 54 bench pages' regions where homr reads the page.
+
+Widened the same day: homr also fails where the region is so flat that its canvas has no
+height (one pixel on 10-schubert careless p07, where three tilted staffs overlap; cv2.resize
+"inv_scale_x > 0"); homr-rs then panicked on a NaN unit size. The fallback now covers exactly
+homr's failing case (canvas_size with a zero side). check_pages unchanged: bench 227
+identical, 6 both fail, the same 7 read where homr fails; Of a Rose 11/11; testdata 41 + 8.
