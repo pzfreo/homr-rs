@@ -255,24 +255,34 @@ impl Conv {
             }
         }
         let reach = *offs.iter().max().expect("a kernel position");
-        let mut block = [[0.0f32; LANES]; X86_OC];
-        // (each stretch's inputs, kk x 16, stay in cache while every output block uses them)
+        let blocks = self.oc.div_ceil(X86_OC);
+        let mut sums = vec![[[0.0f32; LANES]; X86_OC]; blocks];
+        // The kernel positions in chunks, every output block taking each chunk in turn, so
+        // a chunk's inputs and weights stay in the first-level cache; each sum carries on
+        // from the last chunk's, so the order is unchanged.
+        const CHUNK: usize = 128;
         for y in 0..self.oh {
             for x0 in (0..self.ow).step_by(LANES) {
                 let at = y * s * wq + x0;
                 debug_assert!(at + reach + LANES <= planes.len());
-                for ob in 0..self.oc.div_ceil(X86_OC) {
-                    let w = &self.x86[ob * kk * X86_OC..][..kk * X86_OC];
-                    // SAFETY: the build has AVX2 and FMA (x86_simd); the planes are wide
-                    // enough for 16 columns from each stretch at every kernel position
-                    // (`run`), and `w` holds 6 weights for each of the kk positions.
-                    unsafe {
-                        if self.ow - x0 > 8 {
-                            x86_block::<2>(planes.as_ptr().add(at), w.as_ptr(), &offs, &mut block);
-                        } else {
-                            x86_block::<1>(planes.as_ptr().add(at), w.as_ptr(), &offs, &mut block);
+                for q0 in (0..kk).step_by(CHUNK) {
+                    let chunk = &offs[q0..kk.min(q0 + CHUNK)];
+                    for (ob, block) in sums.iter_mut().enumerate() {
+                        let w = &self.x86[(ob * kk + q0) * X86_OC..][..chunk.len() * X86_OC];
+                        // SAFETY: the build has AVX2 and FMA (x86_simd); the planes are
+                        // wide enough for 16 columns from each stretch at every kernel
+                        // position (`run`), and `w` holds 6 weights for each position.
+                        unsafe {
+                            let p = planes.as_ptr().add(at);
+                            if self.ow - x0 > 8 {
+                                x86_block::<2>(p, w.as_ptr(), chunk, block, q0 == 0);
+                            } else {
+                                x86_block::<1>(p, w.as_ptr(), chunk, block, q0 == 0);
+                            }
                         }
                     }
+                }
+                for (ob, block) in sums.iter().enumerate() {
                     for (o, row) in block.iter().enumerate().take(self.oc - ob * X86_OC) {
                         let oc = ob * X86_OC + o;
                         for (j, &v) in row.iter().enumerate().take(self.ow - x0) {
@@ -288,7 +298,8 @@ impl Conv {
 }
 
 /// `run_x86`'s sums for 6 output channels by V x 8 columns (V = 2, or 1 for a row's last
-/// 8 or fewer), each the same fused chain over the kernel positions in order, from zero.
+/// 8 or fewer), each the same fused chain over the kernel positions in order, from zero
+/// (`start`) or from the sums in `block`.
 /// SAFETY: AVX2 and FMA (x86_simd); `p` plus each offset has 8 V readable floats, and `w`
 /// 6 weights for each offset.
 #[cfg(x86_simd)]
@@ -298,9 +309,17 @@ unsafe fn x86_block<const V: usize>(
     w: *const f32,
     offs: &[usize],
     block: &mut [[f32; LANES]; X86_OC],
+    start: bool,
 ) {
     use std::arch::x86_64::*;
     let mut acc = [[_mm256_setzero_ps(); V]; X86_OC];
+    if !start {
+        for (acc, row) in acc.iter_mut().zip(block.iter()) {
+            for (v, acc) in acc.iter_mut().enumerate() {
+                *acc = _mm256_loadu_ps(row.as_ptr().add(8 * v));
+            }
+        }
+    }
     let step = |acc: &mut [[__m256; V]; X86_OC], q: usize| {
         let off = *offs.get_unchecked(q);
         let input: [__m256; V] = std::array::from_fn(|v| _mm256_loadu_ps(p.add(off + 8 * v)));
