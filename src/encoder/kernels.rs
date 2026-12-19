@@ -455,6 +455,9 @@ mod tests {
         let b: Vec<f32> = (0..k * n).map(|_| next()).collect();
         let bias: Vec<f32> = (0..n).map(|_| next()).collect();
         let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let _turn = crate::encoder::THREADS_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::encoder::set_threads(1);
         let one = bits(matmul(&a, &b, m, k, n, Some(&bias)));
         crate::encoder::set_threads(3);
