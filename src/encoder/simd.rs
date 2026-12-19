@@ -12,7 +12,12 @@ type V = v128;
 #[cfg(x86_simd)]
 use std::arch::x86_64::*;
 #[cfg(x86_simd)]
-type V = __m128;
+type V = __m256;
+/// The lanes of V: 8 on x86 (AVX), 4 elsewhere.
+#[cfg(x86_simd)]
+const W: usize = 8;
+#[cfg(not(x86_simd))]
+const W: usize = 4;
 #[inline(always)]
 unsafe fn zero() -> V {
     #[cfg(target_arch = "aarch64")]
@@ -25,7 +30,7 @@ unsafe fn zero() -> V {
     }
     #[cfg(x86_simd)]
     {
-        _mm_setzero_ps()
+        _mm256_setzero_ps()
     }
 }
 #[inline(always)]
@@ -40,7 +45,7 @@ unsafe fn load(p: *const f32) -> V {
     }
     #[cfg(x86_simd)]
     {
-        _mm_loadu_ps(p)
+        _mm256_loadu_ps(p)
     }
 }
 #[inline(always)]
@@ -55,7 +60,7 @@ unsafe fn store(p: *mut f32, v: V) {
     }
     #[cfg(x86_simd)]
     {
-        _mm_storeu_ps(p, v)
+        _mm256_storeu_ps(p, v)
     }
 }
 #[cfg(not(any(
@@ -97,8 +102,8 @@ fn rounded_fma(sum: v128, a: v128, b: v128, c: v128) -> v128 {
 }
 
 #[cfg(test)]
-pub(super) fn test_fma(a: f32, b: f32, c: f32) -> [f32; 4] {
-    let mut out = [0.0; 4];
+pub(super) fn test_fma(a: f32, b: f32, c: f32) -> [f32; W] {
+    let mut out = [0.0; W];
     unsafe {
         store(out.as_mut_ptr(), maddv(splat(a), splat(b), splat(c)));
     }
@@ -116,7 +121,7 @@ unsafe fn splat(x: f32) -> V {
     }
     #[cfg(x86_simd)]
     {
-        _mm_set1_ps(x)
+        _mm256_set1_ps(x)
     }
 }
 macro_rules! binary {
@@ -138,14 +143,14 @@ macro_rules! binary {
         }
     };
 }
-binary!(add, vaddq_f32, f32x4_add, _mm_add_ps);
-binary!(sub, vsubq_f32, f32x4_sub, _mm_sub_ps);
-binary!(mul, vmulq_f32, f32x4_mul, _mm_mul_ps);
-binary!(div, vdivq_f32, f32x4_div, _mm_div_ps);
+binary!(add, vaddq_f32, f32x4_add, _mm256_add_ps);
+binary!(sub, vsubq_f32, f32x4_sub, _mm256_sub_ps);
+binary!(mul, vmulq_f32, f32x4_mul, _mm256_mul_ps);
+binary!(div, vdivq_f32, f32x4_div, _mm256_div_ps);
 // (x86's min and max differ from Arm's only for NaN, and the order of two zeros: neither
 // reaches them, which compare a magnitude with a positive constant, or 0 - x with -88.4)
-binary!(min, vminq_f32, f32x4_min, _mm_min_ps);
-binary!(max, vmaxq_f32, f32x4_max, _mm_max_ps);
+binary!(min, vminq_f32, f32x4_min, _mm256_min_ps);
+binary!(max, vmaxq_f32, f32x4_max, _mm256_max_ps);
 #[inline(always)]
 unsafe fn maddv(a: V, b: V, c: V) -> V {
     #[cfg(target_arch = "aarch64")]
@@ -154,7 +159,7 @@ unsafe fn maddv(a: V, b: V, c: V) -> V {
     }
     #[cfg(x86_simd)]
     {
-        _mm_fmadd_ps(a, b, c)
+        _mm256_fmadd_ps(a, b, c)
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
     {
@@ -206,7 +211,7 @@ unsafe fn erf_vec(v: V) -> V {
     #[cfg(target_arch = "wasm32")]
     let abs = f32x4_abs(v);
     #[cfg(x86_simd)]
-    let abs = _mm_andnot_ps(_mm_set1_ps(-0.0), v);
+    let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
     let a = min(abs, splat(3.925));
     let small = maddv(
         horner(
@@ -248,9 +253,9 @@ unsafe fn erf_vec(v: V) -> V {
     #[cfg(target_arch = "wasm32")]
     let scale = i32x4_add(i32x4_shl(biased, 23), i32x4_splat(0x3f800000));
     #[cfg(x86_simd)]
-    let scale = _mm_castsi128_ps(_mm_add_epi32(
-        _mm_slli_epi32::<23>(_mm_castps_si128(biased)),
-        _mm_set1_epi32(0x3f800000),
+    let scale = _mm256_castsi256_ps(_mm256_add_epi32(
+        _mm256_slli_epi32::<23>(_mm256_castps_si256(biased)),
+        _mm256_set1_epi32(0x3f800000),
     ));
     let exp = mul(
         horner(
@@ -283,13 +288,13 @@ unsafe fn erf_vec(v: V) -> V {
     }
     #[cfg(x86_simd)]
     {
-        let result = _mm_blendv_ps(small, big, _mm_cmpgt_ps(a, splat(0.921875)));
-        _mm_or_ps(_mm_and_ps(v, _mm_set1_ps(-0.0)), result)
+        let result = _mm256_blendv_ps(small, big, _mm256_cmp_ps::<_CMP_GT_OS>(a, splat(0.921875)));
+        _mm256_or_ps(_mm256_and_ps(v, _mm256_set1_ps(-0.0)), result)
     }
 }
 pub(super) unsafe fn activation(x: &mut [f32], gelu: bool) {
-    let n = x.len() / 4 * 4;
-    for i in (0..n).step_by(4) {
+    let n = x.len() / W * W;
+    for i in (0..n).step_by(W) {
         let value = load(x.as_ptr().add(i));
         let result = if gelu {
             // As 617's encoder graph: x * ((erf(x / sqrt 2) + 1) * 0.5), unfused.
@@ -330,10 +335,22 @@ pub(super) unsafe fn depthwise_into(
     out: &mut [f32],
 ) {
     let pw = w + 2 * pad;
+    let whole = c / W * W;
     for pixel in 0..out.len() / c {
         let y = (first_pixel + pixel) / w;
         let xx = (first_pixel + pixel) % w;
-        for ch in (0..c).step_by(4) {
+        // (channels past the last whole vector: the same chain, one at a time)
+        for ch in whole..c {
+            let mut sum = 0.0f32;
+            for ky in 0..kernel {
+                for kx in 0..kernel {
+                    sum = padded[((y + ky) * pw + xx + kx) * c + ch]
+                        .mul_add(packed[(ky * kernel + kx) * c + ch], sum);
+                }
+            }
+            out[pixel * c + ch] = sum + bias[ch];
+        }
+        for ch in (0..whole).step_by(W) {
             let mut sum = zero();
             for ky in 0..kernel {
                 for kx in 0..kernel {
@@ -438,10 +455,13 @@ unsafe fn product_4x16(
 ) {
     product_tiles(a, b, out, m, k, n, bias, |a, b, c| madd(a, b, c))
 }
-/// x86 has 16 vector registers, not Arm's 32: here each 16-column strip of B is first
-/// copied out contiguously, then six rows at a time (12 sums in 8-wide registers, 2 loads,
-/// 1 broadcast; a block's last rows four at a time, or two) run down it, four K a step.
-/// Each value is the same fused chain over ascending K, from its bias or zero.
+/// x86 has 16 vector registers, not Arm's 32: B is first copied out in 16-column strips
+/// (each k x 16, contiguous), then six rows at a time (12 sums in 8-wide registers, 2 loads,
+/// 1 broadcast; a block's last rows four at a time, or two) run down a strip, four K a step.
+/// K is taken in chunks and the rows in blocks, so a block of A stays in the second-level
+/// cache while every strip passes over it (A streamed from memory once a strip had held
+/// fc2 to a third of the processor's speed). Each value is the same fused chain over
+/// ascending K, from its bias or zero, carried on from one chunk to the next.
 #[cfg(x86_simd)]
 #[inline(always)]
 unsafe fn product_4x16(
@@ -453,27 +473,51 @@ unsafe fn product_4x16(
     n: usize,
     bias: Option<&[f32]>,
 ) {
-    let mut strip = vec![0.0f32; k * 16];
-    for col in (0..n).step_by(16) {
+    const KC: usize = 256;
+    const MC: usize = 120;
+    if k == 0 {
+        // no products: each value its bias, or zero
+        for row in out[..m * n].chunks_exact_mut(n) {
+            match bias {
+                Some(bias) => row.copy_from_slice(&bias[..n]),
+                None => row.fill(0.0),
+            }
+        }
+        return;
+    }
+    let strips = n / 16;
+    let mut packed = vec![0.0f32; k * n];
+    for s in 0..strips {
         for p in 0..k {
-            strip[p * 16..][..16].copy_from_slice(&b[p * n + col..][..16]);
+            packed[(s * k + p) * 16..][..16].copy_from_slice(&b[p * n + s * 16..][..16]);
         }
-        let mut row = 0;
-        while row + 6 <= m {
-            rows_x86::<6>(a, &strip, out, row, (col, k, n), bias);
-            row += 6;
-        }
-        while row + 4 <= m {
-            rows_x86::<4>(a, &strip, out, row, (col, k, n), bias);
-            row += 4;
-        }
-        while row + 2 <= m {
-            rows_x86::<2>(a, &strip, out, row, (col, k, n), bias);
-            row += 2;
+    }
+    for k0 in (0..k).step_by(KC) {
+        let kc = KC.min(k - k0);
+        for r0 in (0..m).step_by(MC) {
+            let end = m.min(r0 + MC);
+            for s in 0..strips {
+                let strip = &packed[(s * k + k0) * 16..][..kc * 16];
+                let at = (s * 16, k, n, k0, kc);
+                let mut row = r0;
+                while row + 6 <= end {
+                    rows_x86::<6>(a, strip, out, row, at, bias);
+                    row += 6;
+                }
+                while row + 4 <= end {
+                    rows_x86::<4>(a, strip, out, row, at, bias);
+                    row += 4;
+                }
+                while row + 2 <= end {
+                    rows_x86::<2>(a, strip, out, row, at, bias);
+                    row += 2;
+                }
+            }
         }
     }
 }
-/// R rows of `product_4x16`'s strip (the columns from col, of n; k long).
+/// R rows of `product_4x16`'s strip (the columns from col, of n), for K from k0 to
+/// k0 + kc of k: from the bias or zero at k0 = 0, otherwise from the sums so far in `out`.
 #[cfg(x86_simd)]
 #[inline(always)]
 unsafe fn rows_x86<const R: usize>(
@@ -481,15 +525,18 @@ unsafe fn rows_x86<const R: usize>(
     strip: &[f32],
     out: &mut [f32],
     row: usize,
-    (col, k, n): (usize, usize, usize),
+    (col, k, n, k0, kc): (usize, usize, usize, usize, usize),
     bias: Option<&[f32]>,
 ) {
-    let start = |j: usize| match bias {
-        Some(bias) => _mm256_loadu_ps(bias.as_ptr().add(col + 8 * j)),
-        None => _mm256_setzero_ps(),
-    };
-    let mut acc = [[start(0), start(1)]; R];
-    let a = a.as_ptr().add(row * k);
+    let o = out.as_mut_ptr().add(row * n + col);
+    let mut acc: [[__m256; 2]; R] = std::array::from_fn(|r| {
+        std::array::from_fn(|j| match (k0, bias) {
+            (0, Some(bias)) => _mm256_loadu_ps(bias.as_ptr().add(col + 8 * j)),
+            (0, None) => _mm256_setzero_ps(),
+            _ => _mm256_loadu_ps(o.add(r * n + 8 * j)),
+        })
+    });
+    let a = a.as_ptr().add(row * k + k0);
     let w = strip.as_ptr();
     let step = |acc: &mut [[__m256; 2]; R], p: usize| {
         let w0 = _mm256_loadu_ps(w.add(p * 16));
@@ -501,21 +548,20 @@ unsafe fn rows_x86<const R: usize>(
         }
     };
     let mut p = 0;
-    while p + 4 <= k {
+    while p + 4 <= kc {
         step(&mut acc, p);
         step(&mut acc, p + 1);
         step(&mut acc, p + 2);
         step(&mut acc, p + 3);
         p += 4;
     }
-    while p < k {
+    while p < kc {
         step(&mut acc, p);
         p += 1;
     }
     for (r, acc) in acc.iter().enumerate() {
-        let o = out.as_mut_ptr().add((row + r) * n + col);
-        _mm256_storeu_ps(o, acc[0]);
-        _mm256_storeu_ps(o.add(8), acc[1]);
+        _mm256_storeu_ps(o.add(r * n), acc[0]);
+        _mm256_storeu_ps(o.add(r * n + 8), acc[1]);
     }
 }
 /// Four rows by sixteen columns, ascending K, with the given multiply-add.
