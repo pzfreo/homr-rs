@@ -475,6 +475,9 @@ unsafe fn product_4x16(
 ) {
     const KC: usize = 256;
     const MC: usize = 120;
+    if m == 0 || n == 0 {
+        return; // nothing to write
+    }
     if k == 0 {
         // no products: each value its bias, or zero
         for row in out[..m * n].chunks_exact_mut(n) {
@@ -843,6 +846,9 @@ unsafe fn product_normal_batched(
 mod tests {
     #[test]
     fn threads_with_nothing_to_share() {
+        let _turn = super::super::THREADS_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         super::super::set_threads(2);
         // k = 0: each value is its bias (none here, so zero)
         let mut out = vec![1.0; 8 * 16];

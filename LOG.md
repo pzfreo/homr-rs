@@ -2653,7 +2653,7 @@ homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder by
 - API: `generate_xml(voices, title)` and `generate_xml_with(voices, title, XmlOptions)` are
   unchanged; new `generate_xml_inherited(voices, title, &[Option<TimeSignature>], opts)` and
   `last_time_signatures(xml)`. `score::measure_rests_like` takes the hidden staff's clefs
-  (`Option<&[Symbol]>`); new `score::leading_signs`. The 33dd138 generator's private
+  (`&[Symbol]`); new `score::leading_signs`. The 33dd138 generator's private
   functions are gone.
 ### Page analysis (homr 1.0.0's staff_relations.py, staff detection, regions, hidden staffs), checked
 - **Staffs into systems by two CNNs** (`relations.rs`, a port of staff_relations.py, and
@@ -2810,7 +2810,7 @@ against homr-rs.
   `RUSTFLAGS="-C target-cpu=x86-64-v3"` (or native on any AVX2 machine from 2013 on).
   A plain x86-64 build keeps the scalar loops; there is no runtime detection.
 - Encoder: the 4-wide helpers (`encoder/simd.rs`) on SSE with FMA, erf included, so the
-  depthwise, GELU and LayerNorm kernels run as on NEON. The matrix product packs each
+  depthwise and GELU kernels run as on NEON (LayerNorm is scalar on every target). The matrix product packs each
   16-column strip of B and runs 6 rows x 16 columns in 8-wide registers (12 accumulators
   of x86's 16), 4 K values a step, threads sharing tiles as on Arm. The NEON 4x16 tile in
   4-wide registers spilled (8 GFLOPS); this one reaches 35-40 (onnxruntime 49-63).
@@ -2850,7 +2850,7 @@ AVX-512 (not on this machine), runtime detection for plain x86-64 builds.
   kept between layers, and rows are taken in groups (sums of up to 32 kB) so the narrow
   layers don't reread their weights for every row; the kernel positions in even chunks of
   at most 160. 621 -> 457 ms a tile (onnxruntime 291).
-- Encoder: the helpers are 8 wide on x86 (GELU, depthwise with a scalar tail, LayerNorm),
+- Encoder: the helpers are 8 wide on x86 (GELU, depthwise with a scalar tail),
   and the product blocked by K (256) and rows (120). Page 1's 10 staves 19.6 -> 16.1 s.
 - Decoder attention, every target with vectors (NEON, SIMD128 strict and relaxed, x86):
   the K cache is channel-major, so the scores now take 8 channels at a time over many

@@ -442,6 +442,13 @@ mod tests {
         matmul(&[], &[0.0; 32], usize::MAX / 2 + 1, 2, 16, None);
     }
     #[test]
+    fn empty_products() {
+        // (n = 0 is a multiple of 16: the vector paths see it too)
+        assert!(matmul(&[], &[], 4, 0, 0, None).is_empty());
+        assert!(matmul(&[0.0; 12], &[], 4, 3, 0, None).is_empty());
+        assert!(matmul(&[], &[0.0; 48], 0, 3, 16, None).is_empty());
+    }
+    #[test]
     fn threads_share_rows_without_changing_a_value() {
         let (m, k, n) = (40, 37, 48); // 10 tiles: uneven shares for 3 threads
         let mut x = 0x9e37_79b9u32;
@@ -455,6 +462,9 @@ mod tests {
         let b: Vec<f32> = (0..k * n).map(|_| next()).collect();
         let bias: Vec<f32> = (0..n).map(|_| next()).collect();
         let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let _turn = crate::encoder::THREADS_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::encoder::set_threads(1);
         let one = bits(matmul(&a, &b, m, k, n, Some(&bias)));
         crate::encoder::set_threads(3);
