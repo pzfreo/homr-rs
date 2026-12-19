@@ -25,7 +25,8 @@ const BLOCK: usize = 4;
 /// a * b + c, fused where the hardware does it in one instruction.
 #[cfg(not(any(
     target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    x86_simd
 )))]
 #[inline(always)]
 fn fma(a: f32, b: f32, c: f32) -> f32 {
@@ -51,6 +52,7 @@ pub(crate) struct Conv {
     iw: usize,
     pub(crate) oh: usize,
     pub(crate) ow: usize,
+    #[cfg_attr(x86_simd, allow(dead_code))]
     weights: Vec<f32>,
     bias: Vec<f32>,
     /// ReLU applied as the result is stored
@@ -58,6 +60,9 @@ pub(crate) struct Conv {
     /// the weights for `sme::conv_block`, where the processor has SME (else empty)
     #[cfg(target_arch = "aarch64")]
     sme: Vec<f32>,
+    /// the weights for `run_x86`: [output block of 6][input channel][ky][kx][6 output channels]
+    #[cfg(x86_simd)]
+    x86: Vec<f32>,
 }
 
 impl Conv {
@@ -105,10 +110,27 @@ impl Conv {
             } else {
                 Vec::new()
             },
+            #[cfg(x86_simd)]
+            x86: {
+                let kk = ic * k * k;
+                let mut w = vec![0.0; oc.div_ceil(X86_OC) * kk * X86_OC];
+                for o in 0..oc {
+                    for q in 0..kk {
+                        w[((o / X86_OC) * kk + q) * X86_OC + o % X86_OC] = weights[o * kk + q];
+                    }
+                }
+                w
+            },
         }
     }
 
     pub(crate) fn run(&self, input: &[f32], out: &mut [f32]) {
+        self.run_with(input, out, &mut Vec::new());
+    }
+
+    /// `run` with a buffer for the padded input, kept between layers (a fresh one for each
+    /// is page-faulted in again every time: a quarter of segnet's time on x86 once).
+    pub(crate) fn run_with(&self, input: &[f32], out: &mut [f32], planes: &mut Vec<f32>) {
         let (s, k, p) = (self.stride, self.k, self.pad);
         let ow_round = self.ow.div_ceil(LANES) * LANES;
         // The zero-padded input, split by column phase so that a strided convolution reads
@@ -116,36 +138,59 @@ impl Conv {
         let wq = ow_round + (k - 1) / s + 1;
         let hp = self.ih + 2 * p;
         let plane_len = hp * wq;
-        let mut planes = vec![0f32; s * self.ic * plane_len];
+        planes.clear();
+        planes.resize(s * self.ic * plane_len, 0.0);
+        let planes = &mut planes[..];
         for c in 0..self.ic {
             for y in 0..self.ih {
                 let src = &input[(c * self.ih + y) * self.iw..][..self.iw];
+                if s == 1 {
+                    // one phase: the row is contiguous, from column p
+                    #[cfg(not(x86_simd))]
+                    let at = c * plane_len + (y + p) * wq + p;
+                    #[cfg(x86_simd)]
+                    let at = ((y + p) * self.ic + c) * wq + p;
+                    planes[at..at + self.iw].copy_from_slice(src);
+                    continue;
+                }
                 for (x, &v) in src.iter().enumerate() {
                     let u = x + p;
-                    planes[((u % s) * self.ic + c) * plane_len + (y + p) * wq + u / s] = v;
+                    // On x86 the channels are interleaved by row (phase, row, channel,
+                    // column), so the rows one stretch of output reads are close together.
+                    #[cfg(not(x86_simd))]
+                    let at = ((u % s) * self.ic + c) * plane_len + (y + p) * wq + u / s;
+                    #[cfg(x86_simd)]
+                    let at = (((u % s) * hp + y + p) * self.ic + c) * wq + u / s;
+                    planes[at] = v;
                 }
             }
         }
         #[cfg(target_arch = "aarch64")]
         if !self.sme.is_empty() {
-            return self.run_sme(&planes, (wq, plane_len), out);
+            return self.run_sme(planes, (wq, plane_len), out);
         }
-        for ob in 0..self.oc.div_ceil(BLOCK) {
-            let wblock = &self.weights[ob * self.ic * k * k * BLOCK..][..self.ic * k * k * BLOCK];
-            for y in 0..self.oh {
-                for x0 in (0..ow_round).step_by(LANES) {
-                    let acc = accumulate(self, &planes, wblock, (y, x0, wq, plane_len));
-                    for (o, a) in acc.iter().enumerate() {
-                        let oc = ob * BLOCK + o;
-                        if oc >= self.oc {
-                            break;
-                        }
-                        for (j, &v) in a.iter().enumerate() {
-                            let x = x0 + j;
-                            if x < self.ow {
-                                let v = v + self.bias[oc];
-                                out[(oc * self.oh + y) * self.ow + x] =
-                                    if self.relu { v.max(0.0) } else { v };
+        #[cfg(x86_simd)]
+        self.run_x86(planes, (wq, hp), out);
+        #[cfg(not(x86_simd))]
+        {
+            for ob in 0..self.oc.div_ceil(BLOCK) {
+                let wblock =
+                    &self.weights[ob * self.ic * k * k * BLOCK..][..self.ic * k * k * BLOCK];
+                for y in 0..self.oh {
+                    for x0 in (0..ow_round).step_by(LANES) {
+                        let acc = accumulate(self, planes, wblock, (y, x0, wq, plane_len));
+                        for (o, a) in acc.iter().enumerate() {
+                            let oc = ob * BLOCK + o;
+                            if oc >= self.oc {
+                                break;
+                            }
+                            for (j, &v) in a.iter().enumerate() {
+                                let x = x0 + j;
+                                if x < self.ow {
+                                    let v = v + self.bias[oc];
+                                    out[(oc * self.oh + y) * self.ow + x] =
+                                        if self.relu { v.max(0.0) } else { v };
+                                }
                             }
                         }
                     }
@@ -206,6 +251,144 @@ impl Conv {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Output channels at a time in `run_x86`: two 8-wide vectors.
+#[cfg(x86_simd)]
+const X86_OC: usize = 16;
+
+impl Conv {
+    /// `run` on x86 (AVX2 and FMA): 16 output channels (two vectors of weights) by 6 pixels
+    /// of an output row at a time, 12 sums, each input a broadcast (so no load straddles a
+    /// cache line, as the shifted 16-column loads of the kernel positions did). The kernel
+    /// positions go in chunks; for each, every block of output channels runs along the
+    /// whole row with that chunk's weights, the row's sums kept in a buffer between chunks.
+    /// Each value is the same chain as `accumulate`'s (input channel, ky, kx, from zero),
+    /// then the bias and ReLU as there.
+    #[cfg(x86_simd)]
+    fn run_x86(&self, planes: &[f32], (wq, hp): (usize, usize), out: &mut [f32]) {
+        let (s, k, ic) = (self.stride, self.k, self.ic);
+        let kk = ic * k * k;
+        let mut offs = Vec::with_capacity(kk);
+        for ch in 0..ic {
+            for ky in 0..k {
+                for kx in 0..k {
+                    offs.push((((kx % s) * hp + ky) * ic + ch) * wq + kx / s);
+                }
+            }
+        }
+        let reach = *offs.iter().max().expect("a kernel position");
+        let ocp = self.oc.div_ceil(X86_OC) * X86_OC;
+        // Rows at a time, so that a chunk's weights serve several rows: the narrow layers
+        // (10 to 40 wide, up to 512 channels) otherwise read all their weights again for
+        // each row. Their sums (row, pixel, then output channel padded to whole blocks)
+        // fill at most 128 KB.
+        let rows = (32768 / (self.ow * ocp)).clamp(1, self.oh);
+        let mut sums = vec![0.0f32; rows * self.ow * ocp];
+        // chunks of at most 160 positions, as even as they come (no short last one)
+        let chunk_len = kk.div_ceil(kk.div_ceil(160));
+        for y0 in (0..self.oh).step_by(rows) {
+            let rows = rows.min(self.oh - y0);
+            for q0 in (0..kk).step_by(chunk_len) {
+                let chunk = &offs[q0..kk.min(q0 + chunk_len)];
+                for ob in 0..ocp / X86_OC {
+                    let w = &self.x86[(ob * kk + q0) * X86_OC..][..chunk.len() * X86_OC];
+                    for r in 0..rows {
+                        let at = (y0 + r) * s * ic * wq;
+                        debug_assert!(at + reach + self.ow <= planes.len());
+                        // SAFETY: the build has AVX2 and FMA (x86_simd); every pixel of the row
+                        // at every kernel position is inside the planes (`run`), `w` holds 16
+                        // weights for each position of the chunk, and each pixel's sums 16
+                        // floats from the block's first channel.
+                        unsafe {
+                            let (p, w) = (planes.as_ptr().add(at), w.as_ptr());
+                            let o = sums.as_mut_ptr().add((r * self.ow) * ocp + ob * X86_OC);
+                            let mut x0 = 0;
+                            while x0 + 6 <= self.ow {
+                                x86_block::<6>(p.add(x0), w, chunk, o.add(x0 * ocp), ocp, q0 == 0);
+                                x0 += 6;
+                            }
+                            if x0 + 4 <= self.ow {
+                                x86_block::<4>(p.add(x0), w, chunk, o.add(x0 * ocp), ocp, q0 == 0);
+                                x0 += 4;
+                            }
+                            if x0 + 2 <= self.ow {
+                                x86_block::<2>(p.add(x0), w, chunk, o.add(x0 * ocp), ocp, q0 == 0);
+                                x0 += 2;
+                            }
+                            if x0 < self.ow {
+                                x86_block::<1>(p.add(x0), w, chunk, o.add(x0 * ocp), ocp, q0 == 0);
+                            }
+                        }
+                    }
+                }
+            }
+            for r in 0..rows {
+                let sums = &sums[r * self.ow * ocp..];
+                for oc in 0..self.oc {
+                    let row = &mut out[(oc * self.oh + y0 + r) * self.ow..][..self.ow];
+                    for (x, v) in row.iter_mut().enumerate() {
+                        let sum = sums[x * ocp + oc] + self.bias[oc];
+                        *v = if self.relu { sum.max(0.0) } else { sum };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `run_x86`'s sums for P pixels by 16 output channels, each the same fused chain over the
+/// kernel positions in order, from zero (`start`) or from the sums at `o` (each pixel's 16,
+/// `stride` apart).
+/// SAFETY: AVX2 and FMA (x86_simd); `p` plus each offset has P readable floats, `w` 16
+/// weights for each offset, and `o` 16 floats for each pixel.
+#[cfg(x86_simd)]
+#[inline(always)]
+unsafe fn x86_block<const P: usize>(
+    p: *const f32,
+    w: *const f32,
+    offs: &[usize],
+    o: *mut f32,
+    stride: usize,
+    start: bool,
+) {
+    use std::arch::x86_64::*;
+    let mut acc = [[_mm256_setzero_ps(); 2]; P];
+    if !start {
+        for (j, acc) in acc.iter_mut().enumerate() {
+            for (v, acc) in acc.iter_mut().enumerate() {
+                *acc = _mm256_loadu_ps(o.add(j * stride + 8 * v));
+            }
+        }
+    }
+    let step = |acc: &mut [[__m256; 2]; P], q: usize| {
+        let x = p.add(*offs.get_unchecked(q));
+        let w0 = _mm256_loadu_ps(w.add(q * X86_OC));
+        let w1 = _mm256_loadu_ps(w.add(q * X86_OC + 8));
+        for (j, acc) in acc.iter_mut().enumerate() {
+            let input = _mm256_broadcast_ss(&*x.add(j));
+            acc[0] = _mm256_fmadd_ps(input, w0, acc[0]);
+            acc[1] = _mm256_fmadd_ps(input, w1, acc[1]);
+        }
+    };
+    let kk = offs.len();
+    let mut q = 0;
+    while q + 4 <= kk {
+        step(&mut acc, q);
+        step(&mut acc, q + 1);
+        step(&mut acc, q + 2);
+        step(&mut acc, q + 3);
+        q += 4;
+    }
+    while q < kk {
+        step(&mut acc, q);
+        q += 1;
+    }
+    for (j, acc) in acc.iter().enumerate() {
+        for (v, &acc) in acc.iter().enumerate() {
+            _mm256_storeu_ps(o.add(j * stride + 8 * v), acc);
         }
     }
 }
@@ -315,7 +498,8 @@ fn accumulate(
 
 #[cfg(not(any(
     target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    x86_simd
 )))]
 fn accumulate(
     c: &Conv,
@@ -787,6 +971,7 @@ impl Segnet {
         }
         let mut t: Vec<Vec<f32>> = vec![Vec::new(); self.shapes.len()];
         t[self.input] = input.to_vec();
+        let mut planes = Vec::new();
         for (i, op) in self.ops.iter().enumerate() {
             let (output, result) = match op {
                 Op::Sub {
@@ -819,7 +1004,7 @@ impl Segnet {
                     conv,
                 } => {
                     let mut r = vec![0f32; self.shapes[*output].len()];
-                    conv.run(&t[*input], &mut r);
+                    conv.run_with(&t[*input], &mut r, &mut planes);
                     (*output, r)
                 }
                 Op::Relu { input, output } => {
@@ -876,11 +1061,11 @@ impl Segnet {
                 Op::Upsample { input, output } => {
                     let (s, o) = (self.shapes[*input], self.shapes[*output]);
                     let mut r = vec![0f32; o.len()];
-                    for c in 0..s.c {
-                        for y in 0..o.h {
-                            for x in 0..o.w {
-                                r[(c * o.h + y) * o.w + x] =
-                                    t[*input][(c * s.h + y / 2) * s.w + x / 2];
+                    for (c, plane) in r.chunks_exact_mut(o.h * o.w).enumerate() {
+                        for (y, row) in plane.chunks_exact_mut(o.w).enumerate() {
+                            let src = &t[*input][(c * s.h + y / 2) * s.w..][..s.w];
+                            for (x, v) in row.iter_mut().enumerate() {
+                                *v = src[x / 2];
                             }
                         }
                     }
@@ -967,6 +1152,67 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Each value the fused chain over (input channel, ky, kx) from zero, then the bias.
+    #[cfg(any(target_arch = "aarch64", x86_simd))]
+    #[test]
+    fn the_convolution_is_the_fused_chain_bit_for_bit() {
+        for &(ic, oc, k, s, p, ih, iw) in &[
+            (3, 8, 7, 2, 3, 20, 33),
+            (5, 6, 3, 1, 1, 9, 21),
+            (4, 7, 3, 2, 1, 16, 16),
+            (6, 5, 1, 2, 0, 11, 10),
+            (2, 4, 3, 1, 1, 5, 40),
+            (130, 37, 3, 1, 1, 7, 23),
+        ] {
+            let mut seed = 777u32;
+            let mut rnd = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+            };
+            let input: Vec<f32> = (0..ic * ih * iw).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..oc * ic * k * k).map(|_| rnd()).collect();
+            let b: Vec<f32> = (0..oc).map(|_| rnd()).collect();
+            let conv = Conv::new(&w, &b, ic, oc, k, s, p, ih, iw);
+            let (oh, ow) = (conv.oh, conv.ow);
+            let mut out = vec![0f32; oc * oh * ow];
+            conv.run(&input, &mut out);
+            for o in 0..oc {
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let mut sum = 0f32;
+                        for i in 0..ic {
+                            for ky in 0..k {
+                                for kx in 0..k {
+                                    let (yy, xx) = (
+                                        (y * s + ky) as isize - p as isize,
+                                        (x * s + kx) as isize - p as isize,
+                                    );
+                                    let v = if yy >= 0
+                                        && xx >= 0
+                                        && (yy as usize) < ih
+                                        && (xx as usize) < iw
+                                    {
+                                        input[(i * ih + yy as usize) * iw + xx as usize]
+                                    } else {
+                                        0.0
+                                    };
+                                    sum = v.mul_add(w[((o * ic + i) * k + ky) * k + kx], sum);
+                                }
+                            }
+                        }
+                        let want = sum + b[o];
+                        let got = out[(o * oh + y) * ow + x];
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{ic} {oc} {k} {s} at {o} {y} {x}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

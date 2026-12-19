@@ -351,6 +351,11 @@ port follows homr.
 
 ## Speed
 
+On x86-64, build with AVX2 and FMA (`RUSTFLAGS="-C target-cpu=x86-64-v3"`, or
+`target-cpu=native`): a plain x86-64 build has no vector code and is about 15 times
+slower. Of a Rose on a 4-vCPU Broadwell: 49.8 s a page on 1 thread (homr 50.3 s),
+15.6 s on 4 (homr 27.4 s); the output is bit-identical to Arm's. See LOG.md.
+
 Whole page from masks to MusicXML (the transformer's output replayed), in the
 browser engine (Node/V8): homr in Pyodide 38.1G retired instructions a page,
 this port as WebAssembly 2.2G (17x fewer). Staff detection alone: 41x fewer.
