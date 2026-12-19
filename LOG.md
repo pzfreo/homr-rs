@@ -2653,7 +2653,7 @@ homr 1.0.0 run natively (onnxruntime 1.31.0 and 1.32.0 give identical encoder by
 - API: `generate_xml(voices, title)` and `generate_xml_with(voices, title, XmlOptions)` are
   unchanged; new `generate_xml_inherited(voices, title, &[Option<TimeSignature>], opts)` and
   `last_time_signatures(xml)`. `score::measure_rests_like` takes the hidden staff's clefs
-  (`Option<&[Symbol]>`); new `score::leading_signs`. The 33dd138 generator's private
+  (`&[Symbol]`); new `score::leading_signs`. The 33dd138 generator's private
   functions are gone.
 ### Page analysis (homr 1.0.0's staff_relations.py, staff detection, regions, hidden staffs), checked
 - **Staffs into systems by two CNNs** (`relations.rs`, a port of staff_relations.py, and
