@@ -55,6 +55,9 @@ pub(crate) struct Conv {
     bias: Vec<f32>,
     /// ReLU applied as the result is stored
     pub(crate) relu: bool,
+    /// the weights for `sme::conv_block`, where the processor has SME (else empty)
+    #[cfg(target_arch = "aarch64")]
+    sme: Vec<f32>,
 }
 
 impl Conv {
@@ -96,6 +99,12 @@ impl Conv {
             weights: w,
             bias: b,
             relu: false,
+            #[cfg(target_arch = "aarch64")]
+            sme: if crate::sme::available() {
+                crate::sme::pack_conv(weights, oc, ic * k * k)
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -117,6 +126,10 @@ impl Conv {
                 }
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if !self.sme.is_empty() {
+            return self.run_sme(&planes, (wq, plane_len), out);
+        }
         for ob in 0..self.oc.div_ceil(BLOCK) {
             let wblock = &self.weights[ob * self.ic * k * k * BLOCK..][..self.ic * k * k * BLOCK];
             for y in 0..self.oh {
@@ -134,6 +147,61 @@ impl Conv {
                                 out[(oc * self.oh + y) * self.ow + x] =
                                     if self.relu { v.max(0.0) } else { v };
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Conv {
+    /// `run` on SME: 32 output channels by two 16-column stretches of output at a time
+    /// (any two, so that narrow layers waste little), each value the same chain as
+    /// `accumulate`'s (input channel, ky, kx, from zero), then the bias and ReLU as there.
+    #[cfg(target_arch = "aarch64")]
+    fn run_sme(&self, planes: &[f32], (wq, plane_len): (usize, usize), out: &mut [f32]) {
+        let (s, k, ic) = (self.stride, self.k, self.ic);
+        let kk = ic * k * k;
+        let mut offs = Vec::with_capacity(kk);
+        for ch in 0..ic {
+            for ky in 0..k {
+                for kx in 0..k {
+                    offs.push(((kx % s) * ic + ch) * plane_len + ky * wq + kx / s);
+                }
+            }
+        }
+        let reach = *offs.iter().max().expect("a kernel position");
+        // the stretches: (output row, first column)
+        let stretches: Vec<(usize, usize)> = (0..self.oh)
+            .flat_map(|y| (0..self.ow).step_by(LANES).map(move |x0| (y, x0)))
+            .collect();
+        let mut block = [0.0f32; 32 * 32];
+        for ob in 0..self.oc.div_ceil(32) {
+            let w = &self.sme[ob * kk * 32..][..kk * 32];
+            for pair in stretches.chunks(2) {
+                let at = |&(y, x0): &(usize, usize)| y * s * wq + x0;
+                let (a, b) = (at(&pair[0]), at(pair.get(1).unwrap_or(&pair[0])));
+                debug_assert!(a.max(b) + reach + LANES <= planes.len());
+                // SAFETY: SME is available (the weights were packed); the planes are wide
+                // enough for 16 columns from each stretch at every kernel position (`run`).
+                unsafe {
+                    crate::sme::conv_block(
+                        w.as_ptr(),
+                        planes.as_ptr().add(a),
+                        planes.as_ptr().add(b),
+                        offs.as_ptr(),
+                        kk,
+                        block.as_mut_ptr(),
+                    )
+                };
+                for (half, &(y, x0)) in pair.iter().enumerate() {
+                    for o in 0..32.min(self.oc - ob * 32) {
+                        let oc = ob * 32 + o;
+                        for j in 0..LANES.min(self.ow - x0) {
+                            let v = block[o * 32 + half * LANES + j] + self.bias[oc];
+                            out[(oc * self.oh + y) * self.ow + x0 + j] =
+                                if self.relu { v.max(0.0) } else { v };
                         }
                     }
                 }
@@ -970,6 +1038,40 @@ mod tests {
                 n / 1e6,
                 n / macs
             );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn sme_convolution_is_the_neon_one_bit_for_bit() {
+        if !crate::sme::available() {
+            return;
+        }
+        let mut x = 0x1234_5678u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 2f32.powi((x % 16) as i32 - 8)
+        };
+        // channels not a multiple of 32, odd widths, strides 1 and 2, 1x1 to 7x7
+        for &(ic, oc, k, stride, pad, ih, iw) in &[
+            (3, 40, 7, 2, 3, 22, 37),
+            (16, 6, 1, 1, 0, 9, 10),
+            (24, 33, 3, 1, 1, 20, 20),
+        ] {
+            let weights: Vec<f32> = (0..oc * ic * k * k).map(|_| next()).collect();
+            let bias: Vec<f32> = (0..oc).map(|_| next()).collect();
+            let input: Vec<f32> = (0..ic * ih * iw).map(|_| next()).collect();
+            let mut conv = Conv::new(&weights, &bias, ic, oc, k, stride, pad, ih, iw);
+            conv.relu = true;
+            let n = oc * conv.oh * conv.ow;
+            let (mut sme, mut neon) = (vec![f32::NAN; n], vec![f32::NAN; n]);
+            conv.run(&input, &mut sme);
+            conv.sme.clear();
+            conv.run(&input, &mut neon);
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&sme), bits(&neon), "{ic} {oc} {k} {stride}");
         }
     }
 }

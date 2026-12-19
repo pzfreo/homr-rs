@@ -23,6 +23,8 @@ pub mod relnet;
 pub mod score;
 pub mod segnet;
 pub mod sintable;
+#[cfg(target_arch = "aarch64")]
+mod sme;
 pub mod staff;
 pub mod staff_image;
 pub mod symbols;
