@@ -3,11 +3,15 @@
 //! block of the output is four 16x16 ZA tiles, and FMOPA adds one outer product per K
 //! value. FMOPA rounds each product-sum once, as FMLA does, so every value is the same
 //! fused multiply-add chain as the NEON kernels', in the same order: the bits are the same.
+//! (Except a NaN's payload: ZA arithmetic always gives the default NaN, where NEON passes
+//! an input NaN's payload on. Any NaN stays a NaN.)
 use std::arch::asm;
 use std::sync::OnceLock;
 
 /// The processor can run streaming SME code with a 512-bit vector length (16 floats),
-/// which the kernel's layout assumes.
+/// which the kernel's layout assumes. Apple's chips always do. On Linux the process's
+/// streaming length is the kernel's default (often 32 bytes) unless something set it, so
+/// there SME is usually not used: untested there. Set HOMR_NO_SME (to anything) to not use it.
 pub(crate) fn available() -> bool {
     static SME: OnceLock<bool> = OnceLock::new();
     *SME.get_or_init(|| {
@@ -76,6 +80,15 @@ pub(crate) fn product(
     bias: Option<&[f32]>,
     threads: usize,
 ) {
+    assert!(available(), "sme::product without SME");
+    assert!(
+        a.len() == m * k && b.len() == k * n && out.len() == m * n,
+        "sme::product: lengths"
+    );
+    assert!(
+        bias.is_none_or(|b| b.len() == n),
+        "sme::product: bias length"
+    );
     if m == 0 || n == 0 {
         return;
     }

@@ -18,6 +18,7 @@ static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 pub fn set_threads(n: usize) {
     THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
 }
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn threads() -> usize {
     THREADS.load(std::sync::atomic::Ordering::Relaxed)
 }

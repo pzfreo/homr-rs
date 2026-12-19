@@ -362,7 +362,7 @@ unsafe fn product_threads(
 ) {
     let tiles = m / 4;
     let threads = super::threads().clamp(1, tiles.max(1));
-    if threads == 1 {
+    if threads == 1 || k == 0 || n == 0 {
         return product_tiles(a, b, out, m, k, n, bias, |a, b, c| madd(a, b, c));
     }
     let rows = tiles.div_ceil(threads) * 4;
@@ -648,5 +648,21 @@ unsafe fn product_normal_batched(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    #[test]
+    fn threads_with_nothing_to_share() {
+        super::super::set_threads(2);
+        // k = 0: each value is its bias (none here, so zero)
+        let mut out = vec![1.0; 8 * 16];
+        unsafe { super::product_threads(&[], &[], &mut out, 8, 0, 16, None) };
+        assert!(out.iter().all(|&v| v == 0.0));
+        // n = 0: nothing to write
+        let mut none: Vec<f32> = Vec::new();
+        unsafe { super::product_threads(&[0.0; 24], &[], &mut none, 8, 3, 0, None) };
+        super::super::set_threads(1);
     }
 }

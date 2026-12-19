@@ -56,6 +56,7 @@ pub(crate) struct Conv {
     /// ReLU applied as the result is stored
     pub(crate) relu: bool,
     /// the weights for `sme::conv_block`, where the processor has SME (else empty)
+    #[cfg(target_arch = "aarch64")]
     sme: Vec<f32>,
 }
 
@@ -104,8 +105,6 @@ impl Conv {
             } else {
                 Vec::new()
             },
-            #[cfg(not(target_arch = "aarch64"))]
-            sme: Vec::new(),
         }
     }
 
@@ -172,6 +171,7 @@ impl Conv {
                 }
             }
         }
+        let reach = *offs.iter().max().expect("a kernel position");
         // the stretches: (output row, first column)
         let stretches: Vec<(usize, usize)> = (0..self.oh)
             .flat_map(|y| (0..self.ow).step_by(LANES).map(move |x0| (y, x0)))
@@ -182,7 +182,7 @@ impl Conv {
             for pair in stretches.chunks(2) {
                 let at = |&(y, x0): &(usize, usize)| y * s * wq + x0;
                 let (a, b) = (at(&pair[0]), at(pair.get(1).unwrap_or(&pair[0])));
-                debug_assert!(a.max(b) + offs[kk - 1] + LANES <= planes.len());
+                debug_assert!(a.max(b) + reach + LANES <= planes.len());
                 // SAFETY: SME is available (the weights were packed); the planes are wide
                 // enough for 16 columns from each stretch at every kernel position (`run`).
                 unsafe {

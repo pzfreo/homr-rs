@@ -2782,5 +2782,19 @@ with other work, so cycles are the steadier figure):
 | 4 threads (homr-rs: segnet tiles, staffs in parallel) | 8.0 s, 86.7 G cycles | 3.2 s, 37.2 G cycles |
 
 segnet alone: 257 -> 46 ms a tile (0.97 -> 0.17 G cycles); encoder: 2.59 -> 1.22 G cycles a
-staff, level with onnxruntime's. Not on SME yet: the decoder (1.5 s a page), the
-encoder's depthwise 7x7, GELU and LayerNorm (now most of its 0.3 s a staff).
+staff, level with onnxruntime's. Not on SME: the encoder's depthwise 7x7, GELU and
+LayerNorm (now most of its 0.3 s a staff); the decoder (1.5 s a page) works one token at
+a time, products with one row, where an outer-product unit gains little.
+
+Without SME (HOMR_NO_SME=1 here; homr on onnxruntime 1.20.1, from before its SME kernels),
+as on M1-M3, ARM Linux and most phones: 1 thread homr 20.0 s (81.7 G cycles), homr-rs
+21.2 s (81.9 G); 4 threads homr 9.7 s (103.4 G), homr-rs 7.9 s (86.3 G). MusicXML the
+same with SME and without, all 11 pages.
+
+Independent review (19 Dec): nothing serious. Fixed: the NEON thread split panicked
+when k or n was 0 (unreachable from the encoder graph; test added); sme::product checks
+its lengths and SME itself; segnet's debug bound uses the largest offset (a strided
+kernel's isn't the last); the new code's dead-code warnings off aarch64. Noted: a NaN
+comes out as the default NaN on SME (ZA arithmetic), where NEON passes its payload on;
+on Linux SME is used only if the process's streaming vector length is 64 bytes, which
+isn't the kernel's usual default, so it is normally NEON there (untested: no SME Linux).
