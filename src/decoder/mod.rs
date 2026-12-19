@@ -167,14 +167,16 @@ impl Cache {
                 // elements, and h indexes a complete 64-channel head.
                 #[cfg(any(
                     target_arch = "aarch64",
-                    all(target_arch = "wasm32", target_feature = "simd128")
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    x86_simd
                 ))]
                 unsafe {
                     weighted_sum(&self.v, &scores, h, &mut out);
                 }
                 #[cfg(not(any(
                     target_arch = "aarch64",
-                    all(target_arch = "wasm32", target_feature = "simd128")
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    x86_simd
                 )))]
                 for (p, &s) in scores.iter().enumerate() {
                     for d in 0..HD {
@@ -187,19 +189,24 @@ impl Cache {
         out
     }
     fn scores(&self, q: &[f32], h: usize, out: &mut [f32]) {
+        #[cfg(not(x86_simd))]
         let bulk = self.len / 4 * 4;
+        #[cfg(x86_simd)]
+        let bulk = self.len / 8 * 8;
         // SAFETY: each transposed channel has capacity >= len elements and
         // the complete query/head dimensions are validated by the model loader.
         #[cfg(any(
             target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
         ))]
         unsafe {
             score_simd(q, &self.k, self.capacity, h, &mut out[..bulk]);
         }
         #[cfg(not(any(
             target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
         )))]
         let bulk = 0;
         for (p, s) in out.iter_mut().enumerate().skip(bulk) {
@@ -324,6 +331,60 @@ unsafe fn weighted_sum(values: &[f32], scores: &[f32], h: usize, out: &mut [f32]
     }
 }
 
+/// The aarch64 versions' sums on x86 (AVX2 and FMA), 8 lanes at a time, several sums
+/// side by side (one alone waits on each multiply-add): each value the same fused chain
+/// in the same order.
+#[cfg(x86_simd)]
+unsafe fn score_simd(q: &[f32], keys: &[f32], stride: usize, h: usize, out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    unsafe fn sums<const B: usize>(
+        q: &[f32],
+        keys: &[f32],
+        stride: usize,
+        h: usize,
+        out: &mut [f32],
+        p: usize,
+    ) {
+        let mut sum = [_mm256_setzero_ps(); B];
+        for d in 0..HD {
+            let query = _mm256_set1_ps(*q.get_unchecked(h * HD + d));
+            let k = keys.as_ptr().add((h * HD + d) * stride + p);
+            for (b, sum) in sum.iter_mut().enumerate() {
+                *sum = _mm256_fmadd_ps(_mm256_loadu_ps(k.add(8 * b)), query, *sum);
+            }
+        }
+        for (b, sum) in sum.iter().enumerate() {
+            _mm256_storeu_ps(
+                out.as_mut_ptr().add(p + 8 * b),
+                _mm256_mul_ps(*sum, _mm256_set1_ps(0.125)),
+            );
+        }
+    }
+    let mut p = 0;
+    while p + 32 <= out.len() {
+        sums::<4>(q, keys, stride, h, out, p);
+        p += 32;
+    }
+    while p < out.len() {
+        sums::<1>(q, keys, stride, h, out, p);
+        p += 8;
+    }
+}
+#[cfg(x86_simd)]
+unsafe fn weighted_sum(values: &[f32], scores: &[f32], h: usize, out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); HD / 8];
+    for (p, &s) in scores.iter().enumerate() {
+        let scale = _mm256_set1_ps(s);
+        let v = values.as_ptr().add(p * DIM + h * HD);
+        for (d, acc) in acc.iter_mut().enumerate() {
+            *acc = _mm256_fmadd_ps(_mm256_loadu_ps(v.add(8 * d)), scale, *acc);
+        }
+    }
+    for (d, acc) in acc.iter().enumerate() {
+        _mm256_storeu_ps(out.as_mut_ptr().add(h * HD + 8 * d), *acc);
+    }
+}
 // This optional artifact requires a host whose relaxed multiply-add is fused.
 // The strict SIMD128 artifact remains the fallback for other engines.
 #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]

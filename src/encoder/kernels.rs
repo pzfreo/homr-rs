@@ -43,11 +43,11 @@ pub fn gelu_in_place(x: &mut [f32]) {
         super::parallel::activation(x, true);
         return;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", x86_simd))]
     {
         unsafe { super::simd::activation(x, true) };
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", x86_simd)))]
     for v in x {
         *v = gelu(*v);
     }
@@ -58,11 +58,11 @@ pub fn erf_in_place(x: &mut [f32]) {
         super::parallel::activation(x, false);
         return;
     }
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", x86_simd))]
     {
         unsafe { super::simd::activation(x, false) };
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", x86_simd)))]
     for v in x {
         *v = erf(*v);
     }
@@ -138,7 +138,7 @@ fn product(
         assert_eq!(b.len(), n);
     }
     let mut out = vec![0.0; elements(&[m, n])];
-    #[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "wasm32", target_arch = "aarch64", x86_simd))]
     if m.is_multiple_of(4) && n.is_multiple_of(16) {
         #[cfg(all(target_arch = "wasm32", feature = "encoder-threads"))]
         if m > 0 && n > 0 {
@@ -319,7 +319,7 @@ pub fn depthwise(
     assert_eq!(x.len(), elements(&[h, w, c]));
     assert_eq!(weights.len(), elements(&[c, kernel, kernel]));
     assert_eq!(bias.len(), c);
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", x86_simd))]
     if c.is_multiple_of(4) {
         let pw = w + padding;
         let mut padded = vec![0.0; (h + padding) * pw * c];
@@ -383,7 +383,7 @@ mod tests {
             c.to_bits()
         );
         assert_eq!(fma(a, b, c).to_bits(), c.to_bits());
-        #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", x86_simd))]
         for v in super::super::simd::test_fma(a, b, c) {
             assert_eq!(v.to_bits(), c.to_bits());
         }

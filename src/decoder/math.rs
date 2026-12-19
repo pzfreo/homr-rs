@@ -190,13 +190,20 @@ impl Linear {
         let scale = q.scale * self.scale;
         #[cfg(any(
             target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            x86_simd
         ))]
         if rows >= 4 && self.n.is_multiple_of(4) {
             #[cfg(target_arch = "aarch64")]
             let available = std::arch::is_aarch64_feature_detected!("dotprod");
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", x86_simd))]
             let available = true;
+            // The tiles' sums are of the bytes less 128 (Arm, WebAssembly) or of the bytes
+            // themselves (x86): the same integers once the column sums are added back.
+            #[cfg(not(x86_simd))]
+            let shift = 128;
+            #[cfg(x86_simd)]
+            let shift = 0;
             if available {
                 let bulk = rows / 4 * 4;
                 for r in (0..bulk).step_by(4) {
@@ -214,9 +221,11 @@ impl Linear {
                                 wasm_mat4::<false>(a, b, self.k)
                             }
                         };
+                        #[cfg(x86_simd)]
+                        let dots = unsafe { x86_mat4(a, b, self.k) };
                         for i in 0..4 {
                             for j in 0..4 {
-                                let d = dots[i * 4 + j] + (128 - q.zero) * self.sums[c + j];
+                                let d = dots[i * 4 + j] + (shift - q.zero) * self.sums[c + j];
                                 out[(r + i) * self.n + c + j] = d as f32 * scale + self.bias[c + j];
                             }
                         }
@@ -312,13 +321,65 @@ fn dot(a: &[u8], b: &[i8], _sum: i32) -> i32 {
         }
         neon_dot(a, b)
     }
+    #[cfg(x86_simd)]
+    // SAFETY: the build has AVX2 (x86_simd); the loader enforces multiples of 16 and both
+    // slices have equal length.
+    unsafe {
+        x86_dot(a, b)
+    }
     #[cfg(not(any(
         target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        x86_simd
     )))]
     {
         a.iter().zip(b).map(|(&a, &b)| a as i32 * b as i32).sum()
     }
+}
+/// `x86_dot` for 4 rows of A by 4 columns of B (k bytes each), two columns at a time.
+#[cfg(x86_simd)]
+unsafe fn x86_mat4(a: &[u8], b: &[i8], k: usize) -> [i32; 16] {
+    use core::arch::x86_64::*;
+    let mut dots = [0i32; 16];
+    let total = |s: __m256i| {
+        let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+        _mm_cvtsi128_si32(s)
+    };
+    for c in (0..4).step_by(2) {
+        let mut acc = [[_mm256_setzero_si256(); 2]; 4];
+        for i in (0..k).step_by(16) {
+            let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add(c * k + i).cast()));
+            let b1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add((c + 1) * k + i).cast()));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let av = _mm256_cvtepu8_epi16(_mm_loadu_si128(a.as_ptr().add(r * k + i).cast()));
+                acc[0] = _mm256_add_epi32(acc[0], _mm256_madd_epi16(av, b0));
+                acc[1] = _mm256_add_epi32(acc[1], _mm256_madd_epi16(av, b1));
+            }
+        }
+        for (r, acc) in acc.iter().enumerate() {
+            dots[r * 4 + c] = total(acc[0]);
+            dots[r * 4 + c + 1] = total(acc[1]);
+        }
+    }
+    dots
+}
+/// The plain loop's sum on AVX2: each byte widened to 16 bits, pairs of products added in
+/// 32 bits (at most 2 x 255 x 128), so exact, as integer sums are in any order.
+#[cfg(x86_simd)]
+unsafe fn x86_dot(a: &[u8], b: &[i8]) -> i32 {
+    use core::arch::x86_64::*;
+    let mut s = _mm256_setzero_si256();
+    for i in (0..a.len()).step_by(16) {
+        let av = _mm256_cvtepu8_epi16(_mm_loadu_si128(a.as_ptr().add(i).cast()));
+        let bv = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add(i).cast()));
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(av, bv));
+    }
+    let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s));
+    _mm_cvtsi128_si32(s)
 }
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 unsafe fn wasm_dot(a: &[u8], b: &[i8]) -> i32 {

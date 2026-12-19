@@ -5,7 +5,7 @@ pub mod gpu;
 pub mod kernels;
 #[cfg(all(target_arch = "wasm32", feature = "encoder-threads"))]
 mod parallel;
-#[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "wasm32", target_arch = "aarch64", x86_simd))]
 mod simd;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -18,7 +18,7 @@ static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 pub fn set_threads(n: usize) {
     THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", x86_simd))]
 pub(crate) fn threads() -> usize {
     THREADS.load(std::sync::atomic::Ordering::Relaxed)
 }

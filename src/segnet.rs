@@ -25,7 +25,8 @@ const BLOCK: usize = 4;
 /// a * b + c, fused where the hardware does it in one instruction.
 #[cfg(not(any(
     target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    x86_simd
 )))]
 #[inline(always)]
 fn fma(a: f32, b: f32, c: f32) -> f32 {
@@ -51,6 +52,7 @@ pub(crate) struct Conv {
     iw: usize,
     pub(crate) oh: usize,
     pub(crate) ow: usize,
+    #[cfg_attr(x86_simd, allow(dead_code))]
     weights: Vec<f32>,
     bias: Vec<f32>,
     /// ReLU applied as the result is stored
@@ -58,6 +60,9 @@ pub(crate) struct Conv {
     /// the weights for `sme::conv_block`, where the processor has SME (else empty)
     #[cfg(target_arch = "aarch64")]
     sme: Vec<f32>,
+    /// the weights for `run_x86`: [output block of 6][input channel][ky][kx][6 output channels]
+    #[cfg(x86_simd)]
+    x86: Vec<f32>,
 }
 
 impl Conv {
@@ -105,6 +110,17 @@ impl Conv {
             } else {
                 Vec::new()
             },
+            #[cfg(x86_simd)]
+            x86: {
+                let kk = ic * k * k;
+                let mut w = vec![0.0; oc.div_ceil(X86_OC) * kk * X86_OC];
+                for o in 0..oc {
+                    for q in 0..kk {
+                        w[((o / X86_OC) * kk + q) * X86_OC + o % X86_OC] = weights[o * kk + q];
+                    }
+                }
+                w
+            },
         }
     }
 
@@ -130,22 +146,28 @@ impl Conv {
         if !self.sme.is_empty() {
             return self.run_sme(&planes, (wq, plane_len), out);
         }
-        for ob in 0..self.oc.div_ceil(BLOCK) {
-            let wblock = &self.weights[ob * self.ic * k * k * BLOCK..][..self.ic * k * k * BLOCK];
-            for y in 0..self.oh {
-                for x0 in (0..ow_round).step_by(LANES) {
-                    let acc = accumulate(self, &planes, wblock, (y, x0, wq, plane_len));
-                    for (o, a) in acc.iter().enumerate() {
-                        let oc = ob * BLOCK + o;
-                        if oc >= self.oc {
-                            break;
-                        }
-                        for (j, &v) in a.iter().enumerate() {
-                            let x = x0 + j;
-                            if x < self.ow {
-                                let v = v + self.bias[oc];
-                                out[(oc * self.oh + y) * self.ow + x] =
-                                    if self.relu { v.max(0.0) } else { v };
+        #[cfg(x86_simd)]
+        self.run_x86(&planes, (wq, plane_len), out);
+        #[cfg(not(x86_simd))]
+        {
+            for ob in 0..self.oc.div_ceil(BLOCK) {
+                let wblock =
+                    &self.weights[ob * self.ic * k * k * BLOCK..][..self.ic * k * k * BLOCK];
+                for y in 0..self.oh {
+                    for x0 in (0..ow_round).step_by(LANES) {
+                        let acc = accumulate(self, &planes, wblock, (y, x0, wq, plane_len));
+                        for (o, a) in acc.iter().enumerate() {
+                            let oc = ob * BLOCK + o;
+                            if oc >= self.oc {
+                                break;
+                            }
+                            for (j, &v) in a.iter().enumerate() {
+                                let x = x0 + j;
+                                if x < self.ow {
+                                    let v = v + self.bias[oc];
+                                    out[(oc * self.oh + y) * self.ow + x] =
+                                        if self.relu { v.max(0.0) } else { v };
+                                }
                             }
                         }
                     }
@@ -206,6 +228,105 @@ impl Conv {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Output channels at a time in `run_x86`.
+#[cfg(x86_simd)]
+const X86_OC: usize = 6;
+
+impl Conv {
+    /// `run` on x86 (AVX2 and FMA): 6 output channels by 16 columns of an output row at a
+    /// time, 12 sums in 8-wide registers. As on SME, each kernel position's 16 inputs are
+    /// contiguous in the planes, at an offset from the row's: the inputs are two loads and
+    /// each weight a broadcast. Each value is the same chain as `accumulate`'s (input
+    /// channel, ky, kx, from zero), then the bias and ReLU as there.
+    #[cfg(x86_simd)]
+    fn run_x86(&self, planes: &[f32], (wq, plane_len): (usize, usize), out: &mut [f32]) {
+        let (s, k, ic) = (self.stride, self.k, self.ic);
+        let kk = ic * k * k;
+        let mut offs = Vec::with_capacity(kk);
+        for ch in 0..ic {
+            for ky in 0..k {
+                for kx in 0..k {
+                    offs.push(((kx % s) * ic + ch) * plane_len + ky * wq + kx / s);
+                }
+            }
+        }
+        let reach = *offs.iter().max().expect("a kernel position");
+        let mut block = [[0.0f32; LANES]; X86_OC];
+        // (each stretch's inputs, kk x 16, stay in cache while every output block uses them)
+        for y in 0..self.oh {
+            for x0 in (0..self.ow).step_by(LANES) {
+                let at = y * s * wq + x0;
+                debug_assert!(at + reach + LANES <= planes.len());
+                for ob in 0..self.oc.div_ceil(X86_OC) {
+                    let w = &self.x86[ob * kk * X86_OC..][..kk * X86_OC];
+                    // SAFETY: the build has AVX2 and FMA (x86_simd); the planes are wide
+                    // enough for 16 columns from each stretch at every kernel position
+                    // (`run`), and `w` holds 6 weights for each of the kk positions.
+                    unsafe {
+                        if self.ow - x0 > 8 {
+                            x86_block::<2>(planes.as_ptr().add(at), w.as_ptr(), &offs, &mut block);
+                        } else {
+                            x86_block::<1>(planes.as_ptr().add(at), w.as_ptr(), &offs, &mut block);
+                        }
+                    }
+                    for (o, row) in block.iter().enumerate().take(self.oc - ob * X86_OC) {
+                        let oc = ob * X86_OC + o;
+                        for (j, &v) in row.iter().enumerate().take(self.ow - x0) {
+                            let v = v + self.bias[oc];
+                            out[(oc * self.oh + y) * self.ow + x0 + j] =
+                                if self.relu { v.max(0.0) } else { v };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `run_x86`'s sums for 6 output channels by V x 8 columns (V = 2, or 1 for a row's last
+/// 8 or fewer), each the same fused chain over the kernel positions in order, from zero.
+/// SAFETY: AVX2 and FMA (x86_simd); `p` plus each offset has 8 V readable floats, and `w`
+/// 6 weights for each offset.
+#[cfg(x86_simd)]
+#[inline(always)]
+unsafe fn x86_block<const V: usize>(
+    p: *const f32,
+    w: *const f32,
+    offs: &[usize],
+    block: &mut [[f32; LANES]; X86_OC],
+) {
+    use std::arch::x86_64::*;
+    let mut acc = [[_mm256_setzero_ps(); V]; X86_OC];
+    let step = |acc: &mut [[__m256; V]; X86_OC], q: usize| {
+        let off = *offs.get_unchecked(q);
+        let input: [__m256; V] = std::array::from_fn(|v| _mm256_loadu_ps(p.add(off + 8 * v)));
+        for (o, acc) in acc.iter_mut().enumerate() {
+            let wo = _mm256_broadcast_ss(&*w.add(q * X86_OC + o));
+            for (acc, &input) in acc.iter_mut().zip(&input) {
+                *acc = _mm256_fmadd_ps(input, wo, *acc);
+            }
+        }
+    };
+    let kk = offs.len();
+    let mut q = 0;
+    while q + 4 <= kk {
+        step(&mut acc, q);
+        step(&mut acc, q + 1);
+        step(&mut acc, q + 2);
+        step(&mut acc, q + 3);
+        q += 4;
+    }
+    while q < kk {
+        step(&mut acc, q);
+        q += 1;
+    }
+    for (row, acc) in block.iter_mut().zip(&acc) {
+        for (v, &acc) in acc.iter().enumerate() {
+            _mm256_storeu_ps(row.as_mut_ptr().add(8 * v), acc);
         }
     }
 }
@@ -315,7 +436,8 @@ fn accumulate(
 
 #[cfg(not(any(
     target_arch = "aarch64",
-    all(target_arch = "wasm32", target_feature = "simd128")
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    x86_simd
 )))]
 fn accumulate(
     c: &Conv,
