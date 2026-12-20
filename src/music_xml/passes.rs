@@ -12,12 +12,71 @@ use crate::rational::Frac;
 /// mark_tuplets]
 pub fn complete(part: &mut Part) -> Result<(), String> {
     rebalance_voices(part);
+    close_overlong_gaps(part);
     convert_ties(part);
     add_accidentals(part)?;
     add_stems(part);
     convert_beams(part);
     mark_tuplets(part);
     Ok(())
+}
+
+/// Not in homr. A measure read longer than its time signature, with silences inside a
+/// voice (between two of its notes), has them closed up: the voice's later notes move
+/// earlier. Tokens say which notes start together, not when (tokens.rs set_start_times),
+/// so a note left out of the group it starts with waits for the earliest sounding note
+/// to end. Editions barred between the staves only (Mensurstriche), where a voice's note
+/// carries on over the barline, are read like this: a bar of 2/2 read as 7 beats, its
+/// alto silent for a beat after each of its notes. A measure of the right length is left
+/// alone, where such a silence is more likely meant (a unison printed as one note).
+/// A voice's silence before its first note is kept.
+fn close_overlong_gaps(part: &mut Part) {
+    let mut length = None; // of a measure, in divisions, from the last time signature
+    for measure in &mut part.measures {
+        for item in &measure.items {
+            if let Item::Time(t) = item {
+                length = match (t.beats.parse::<i64>(), t.beat_type.parse::<i64>()) {
+                    (Ok(beats), Ok(beat_type)) if beat_type > 0 => {
+                        Some(beats * part.divisions * 4 / beat_type)
+                    }
+                    _ => None,
+                };
+            }
+        }
+        let Some(length) = length else { continue };
+        let end = measure.notes().iter().map(|n| n.end()).max().unwrap_or(0);
+        if measure.is_rest_filler || end <= length {
+            continue;
+        }
+        let mut voices: Vec<(i64, i64)> =
+            measure.notes().iter().map(|n| (n.staff, n.voice)).collect();
+        voices.sort();
+        voices.dedup();
+        for (staff, voice) in voices {
+            let mut indices: Vec<usize> = measure
+                .note_indices()
+                .into_iter()
+                .filter(|&i| (measure.note(i).staff, measure.note(i).voice) == (staff, voice))
+                .collect();
+            indices.sort_by_key(|&i| measure.note(i).start); // stable: grace notes stay before theirs
+            let mut free: Option<i64> = None; // when the voice's notes so far have ended
+            let mut shift = 0;
+            let mut last_start = None;
+            for i in indices {
+                let start = measure.note(i).start;
+                if last_start != Some(start) {
+                    // the first note at a new time: a silence before it is closed
+                    if let Some(f) = free {
+                        shift = (start - f).max(0);
+                    }
+                    last_start = Some(start);
+                }
+                let note = measure.note_mut(i);
+                note.start -= shift;
+                free = Some(free.unwrap_or(0).max(note.end()));
+            }
+        }
+    }
 }
 
 /// Stable, non-overlapping voices per staff for each measure.
@@ -446,5 +505,79 @@ pub fn shorten_measure_rests_in_pickup(parts: &mut [Part]) {
                 measure.note_mut(i).duration = Some(duration);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(voice: i64, start: i64, duration: i64) -> Item {
+        let pitch = Some(Pitch {
+            step: "C".into(),
+            octave: "4".into(),
+            alter: None,
+        });
+        Item::Note(Box::new(Note {
+            staff: 1,
+            voice,
+            pitch,
+            start,
+            duration: Some(duration),
+            ..Default::default()
+        }))
+    }
+    fn starts(measure: &Measure, voice: i64) -> Vec<i64> {
+        measure
+            .notes()
+            .iter()
+            .filter(|n| n.voice == voice)
+            .map(|n| n.start)
+            .collect()
+    }
+    fn part(measures: Vec<Vec<Item>>) -> Part {
+        let mut part = Part::new("P1".into(), false);
+        part.divisions = 2;
+        for (i, mut items) in measures.into_iter().enumerate() {
+            if i == 0 {
+                items.insert(
+                    0,
+                    Item::Time(Time {
+                        beats: "2".into(),
+                        beat_type: "2".into(),
+                        time: 0,
+                    }),
+                );
+            }
+            let mut m = Measure::new(i as i64 + 1);
+            m.items = items;
+            part.measures.push(m);
+        }
+        part
+    }
+
+    #[test]
+    fn an_overlong_measure_has_its_voices_silences_closed() {
+        // Es ist ein Ros (Praetorius), barred between the staves: 2/2 read as 7 beats.
+        let mut p = part(vec![
+            vec![note(1, 0, 8)],
+            vec![
+                note(2, 0, 3),
+                note(1, 3, 4),
+                note(2, 7, 1),
+                note(2, 8, 4),
+                note(1, 12, 2),
+            ],
+        ]);
+        close_overlong_gaps(&mut p);
+        assert_eq!(starts(&p.measures[1], 2), vec![0, 3, 4]);
+        assert_eq!(starts(&p.measures[1], 1), vec![3, 7]); // (the silence before its first note kept)
+    }
+
+    #[test]
+    fn a_measure_of_the_right_length_is_left_alone() {
+        let mut p = part(vec![vec![note(1, 0, 8), note(2, 0, 2), note(2, 4, 4)]]);
+        close_overlong_gaps(&mut p);
+        assert_eq!(starts(&p.measures[0], 2), vec![0, 4]);
     }
 }
