@@ -28,8 +28,11 @@ pub fn complete(part: &mut Part) -> Result<(), String> {
 /// to end. Editions barred between the staves only (Mensurstriche), where a voice's note
 /// carries on over the barline, are read like this: a bar of 2/2 read as 7 beats, its
 /// alto silent for a beat after each of its notes. A measure of the right length is left
-/// alone, where such a silence is more likely meant (a unison printed as one note).
-/// A voice's silence before its first note is kept.
+/// alone, where such a silence is more likely meant (a unison printed as one note), and
+/// so is a voice that fits its measure when another voice runs over (a misread length
+/// there). A voice's silence before its first note is kept. A dynamic, octave shift or
+/// clef at a moved note's time moves with it; one later than the measure's new end comes
+/// back to it.
 fn close_overlong_gaps(part: &mut Part) {
     let mut length = None; // of a measure, in divisions, from the last time signature
     for measure in &mut part.measures {
@@ -48,6 +51,7 @@ fn close_overlong_gaps(part: &mut Part) {
         if measure.is_rest_filler || end <= length {
             continue;
         }
+        let mut moved: Vec<(i64, i64, i64)> = Vec::new(); // staff, old start, new start
         let mut voices: Vec<(i64, i64)> =
             measure.notes().iter().map(|n| (n.staff, n.voice)).collect();
         voices.sort();
@@ -59,6 +63,15 @@ fn close_overlong_gaps(part: &mut Part) {
                 .filter(|&i| (measure.note(i).staff, measure.note(i).voice) == (staff, voice))
                 .collect();
             indices.sort_by_key(|&i| measure.note(i).start); // stable: grace notes stay before theirs
+            if indices
+                .iter()
+                .map(|&i| measure.note(i).end())
+                .max()
+                .unwrap_or(0)
+                <= length
+            {
+                continue; // this voice fits its measure: its silences are meant
+            }
             let mut free: Option<i64> = None; // when the voice's notes so far have ended
             let mut shift = 0;
             let mut last_start = None;
@@ -72,8 +85,31 @@ fn close_overlong_gaps(part: &mut Part) {
                     last_start = Some(start);
                 }
                 let note = measure.note_mut(i);
+                if shift > 0 {
+                    moved.push((staff, note.start, note.start - shift));
+                }
                 note.start -= shift;
                 free = Some(free.unwrap_or(0).max(note.end()));
+            }
+        }
+        if moved.is_empty() {
+            continue;
+        }
+        let end = measure.notes().iter().map(|n| n.end()).max().unwrap_or(0);
+        for item in &mut measure.items {
+            let (staff, time) = match item {
+                Item::Dynamics(d) => (d.staff, &mut d.time),
+                Item::OctaveShift(o) => (o.staff, &mut o.time),
+                Item::Clef(c) => (c.staff, &mut c.time),
+                _ => continue,
+            };
+            if let Some(&(_, _, to)) = moved
+                .iter()
+                .find(|(s, from, _)| *s == staff && *from == *time)
+            {
+                *time = to;
+            } else if *time > end {
+                *time = end;
             }
         }
     }
@@ -572,6 +608,43 @@ mod tests {
         close_overlong_gaps(&mut p);
         assert_eq!(starts(&p.measures[1], 2), vec![0, 3, 4]);
         assert_eq!(starts(&p.measures[1], 1), vec![3, 7]); // (the silence before its first note kept)
+    }
+
+    #[test]
+    fn a_voice_that_fits_is_left_alone_when_another_runs_over() {
+        // 4/4 read as 5 beats from voice 1's last note; voice 2's beat-3 silence is meant.
+        let mut p = part(vec![vec![
+            note(1, 0, 4),
+            note(1, 4, 6),
+            note(2, 0, 4),
+            note(2, 6, 2),
+        ]]);
+        p.measures[0].items[0] = Item::Time(Time {
+            beats: "4".into(),
+            beat_type: "4".into(),
+            time: 0,
+        });
+        close_overlong_gaps(&mut p);
+        assert_eq!(starts(&p.measures[0], 2), vec![0, 6]);
+    }
+
+    #[test]
+    fn a_dynamic_moves_with_its_note() {
+        let mut p = part(vec![vec![note(2, 0, 3), note(2, 7, 1), note(2, 8, 4)]]);
+        p.measures[0].items.push(Item::Dynamics(Dynamics {
+            staff: 1,
+            marks: vec![],
+            time: 7,
+        }));
+        close_overlong_gaps(&mut p);
+        let time = p.measures[0].items.iter().find_map(|i| {
+            if let Item::Dynamics(d) = i {
+                Some(d.time)
+            } else {
+                None
+            }
+        });
+        assert_eq!(time, Some(3));
     }
 
     #[test]
