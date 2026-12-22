@@ -860,7 +860,8 @@ fn share_in_column(left: f64, right: f64, column: (f64, f64)) -> f64 {
 
 /// _left_page: the staffs of the left page, if the photo shows two pages side by side: two
 /// columns of at least two staffs each, with an empty gutter between them and of similar width.
-fn left_page(staffs: Vec<Staff>) -> Vec<Staff> {
+/// And the staffs right of the gutter, which homr drops (empty for one page).
+fn left_page(staffs: Vec<Staff>) -> (Vec<Staff>, Vec<Staff>) {
     const MIN_STAFFS_PER_PAGE: usize = 2;
     let unit = median(staffs.iter().map(unit_size).collect());
     let mut splits: Vec<f64> = staffs.iter().map(|s| s.max_x).collect();
@@ -879,29 +880,31 @@ fn left_page(staffs: Vec<Staff>) -> Vec<Staff> {
         let left_width = median(left.iter().map(|s| s.max_x - s.min_x).collect());
         let right_width = median(right.iter().map(|s| s.max_x - s.min_x).collect());
         if left_width >= right_width / 2.0 {
-            return staffs.into_iter().filter(|s| s.max_x <= split).collect();
+            return staffs.into_iter().partition(|s| s.max_x <= split);
         }
     }
-    staffs
+    (staffs, vec![])
 }
 
 /// Removes staffs of a neighbor page, e.g. in a photo of a book. If two pages are fully
 /// visible, only the left one is kept. Staffs of a partly visible page are much shorter
-/// than the staffs of the page and mostly beside them.
-fn filter_neighbor_page(staffs: Vec<Staff>) -> Vec<Staff> {
+/// than the staffs of the page and mostly beside them. The right page's staffs, where two
+/// were visible, come second.
+fn filter_neighbor_page(staffs: Vec<Staff>) -> (Vec<Staff>, Vec<Staff>) {
     if staffs.is_empty() {
-        return staffs;
+        return (staffs, vec![]);
     }
-    let staffs = left_page(staffs);
+    let (staffs, right) = left_page(staffs);
     let extents: Vec<(f64, f64)> = staffs.iter().map(|s| (s.min_x, s.max_x)).collect();
     let column = main_column(&extents);
     let min_width = (column.1 - column.0) / 2.0;
-    staffs
+    let staffs = staffs
         .into_iter()
         .filter(|s| {
             s.max_x - s.min_x >= min_width || share_in_column(s.min_x, s.max_x, column) >= 0.5
         })
-        .collect()
+        .collect();
+    (staffs, right)
 }
 
 /// Positions across the page, as fraction of its width, to search for staffs without clef
@@ -1014,6 +1017,20 @@ pub fn detect_staff(
     clefs: &[RBox],
     bars: &[RBox],
 ) -> Result<Vec<Staff>, String> {
+    Ok(detect_staff_pages(image, symbols, h, w, f, clefs, bars)?.0)
+}
+
+/// detect_staff, and the staffs it leaves out because they are on the right one of two pages
+/// side by side (not in homr, which drops them): for a caller that reads each page by itself.
+pub fn detect_staff_pages(
+    image: &[u8],
+    symbols: Option<&[u8]>,
+    h: usize,
+    w: usize,
+    f: &Fragments,
+    clefs: &[RBox],
+    bars: &[RBox],
+) -> Result<(Vec<Staff>, Vec<Staff>), String> {
     detect_staff_mid(image, symbols, h, w, f, clefs, bars, &mut None)
 }
 
@@ -1031,7 +1048,7 @@ pub fn detect_staff_mid(
     clefs: &[RBox],
     bars: &[RBox],
     mid: &mut Option<Mid>,
-) -> Result<Vec<Staff>, String> {
+) -> Result<(Vec<Staff>, Vec<Staff>), String> {
     let all: Vec<usize> = (0..f.boxes.len()).collect();
     let clef_anchors = find_staff_anchors(&all, clefs, true, f);
     let others = predict_other_anchors_from_clefs(&clef_anchors, image, h, w)?;
@@ -1078,9 +1095,10 @@ pub fn detect_staff_mid(
         .map(|s| resample_staff(s, &anchors, f))
         .collect::<Result<Vec<_>, _>>()?;
     let staffs = filter_edge_of_vision(staffs, h, w);
-    let mut staffs = filter_neighbor_page(staffs);
+    let (mut staffs, mut right) = filter_neighbor_page(staffs);
     staffs.sort_by(|a, b| a.min_y.partial_cmp(&b.min_y).unwrap());
-    Ok(staffs)
+    right.sort_by(|a, b| a.min_y.partial_cmp(&b.min_y).unwrap());
+    Ok((staffs, right))
 }
 
 /// For debugging: the fragments each moved copy of `sym` touches, and how they connect.
@@ -1108,4 +1126,41 @@ pub fn debug_symbol(sym: &RBox, f: &Fragments) -> Vec<(f64, Vec<usize>, Vec<Vec<
             (dx, ov, con)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staff(x0: f64, x1: f64, y: f64) -> Staff {
+        let grid = (0..=((x1 - x0) / 10.0) as usize)
+            .map(|i| StaffPoint {
+                x: x0 + 10.0 * i as f64,
+                y: (0..5).map(|l| y + 10.0 * l as f64).collect(),
+                angle: 0.0,
+            })
+            .collect();
+        Staff::from_grid(grid).unwrap()
+    }
+    fn starts(staffs: &[Staff]) -> Vec<(f64, f64)> {
+        staffs.iter().map(|s| (s.min_x, s.min_y)).collect()
+    }
+
+    #[test]
+    fn the_right_page_is_left_out_and_handed_back() {
+        let page = |x0: f64| (0..3).map(move |i| staff(x0, x0 + 800.0, 100.0 + 200.0 * i as f64));
+        let (left, right) = filter_neighbor_page(page(100.0).chain(page(1100.0)).collect());
+        assert_eq!(
+            starts(&left),
+            [(100.0, 100.0), (100.0, 300.0), (100.0, 500.0)]
+        );
+        assert_eq!(
+            starts(&right),
+            [(1100.0, 100.0), (1100.0, 300.0), (1100.0, 500.0)]
+        );
+        // one page, one of its lines in two pieces: all of it, and nothing beside it
+        let one = page(100.0).chain([staff(100.0, 400.0, 700.0), staff(500.0, 900.0, 700.0)]);
+        let (left, right) = filter_neighbor_page(one.collect());
+        assert_eq!((left.len(), right.len()), (5, 0));
+    }
 }
